@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/target/
+Cargo.lock.orig
+
+# Learning notes (Russian explanations) — intentionally NOT version controlled
+/learning/
+
+# Docs — kept local, not version controlled (for now)
+/docs/
+
+# Environment / local config (relay & discovery endpoints live here)
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Local identity / keys / state produced at runtime
+*.key
+*.pem

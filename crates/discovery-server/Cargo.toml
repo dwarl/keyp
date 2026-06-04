@@ -1,0 +1,16 @@
+[package]
+name = "keyp-discovery-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "keyp-discovery"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

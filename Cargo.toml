@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+authors = ["keyp authors"]
+
+# Shared dependency versions are declared here and referenced from member crates with
+# `dep.workspace = true`. Populated as stages land; intentionally empty for the S0 scaffold.
+[workspace.dependencies]
+
+# Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
+[workspace.lints.clippy]
+all = "warn"

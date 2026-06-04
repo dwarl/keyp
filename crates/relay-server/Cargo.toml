@@ -1,0 +1,16 @@
+[package]
+name = "keyp-relay-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "keyp-relay"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

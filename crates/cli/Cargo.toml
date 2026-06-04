@@ -1,0 +1,17 @@
+[package]
+name = "keyp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Secure 1:1 peer-to-peer file transfer by key, without entering an IP."
+
+[[bin]]
+name = "keyp"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
