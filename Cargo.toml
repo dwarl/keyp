@@ -18,6 +18,10 @@ rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"]
 blake3 = "1"
 anyhow = "1"
 tempfile = "3"
+# Protocol message serialization. serde derives (de)serialization; postcard is a compact binary
+# format well suited to wire protocols.
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

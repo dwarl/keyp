@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+serde.workspace = true
+postcard.workspace = true
+anyhow.workspace = true
 
 [lints]
 workspace = true
