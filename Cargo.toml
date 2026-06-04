@@ -10,8 +10,14 @@ license = "MIT OR Apache-2.0"
 authors = ["keyp authors"]
 
 # Shared dependency versions are declared here and referenced from member crates with
-# `dep.workspace = true`. Populated as stages land; intentionally empty for the S0 scaffold.
+# `dep.workspace = true`, so the whole workspace uses one version of each.
 [workspace.dependencies]
+# Certificate + Ed25519 key generation. `ring` backend keeps builds light and matches the
+# rustls `ring` provider we use in the transport layer later.
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+blake3 = "1"
+anyhow = "1"
+tempfile = "3"
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

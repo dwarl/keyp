@@ -9,6 +9,9 @@ Cargo.lock.orig
 # Docs — kept local, not version controlled (for now)
 /docs/
 
+# Local Claude Code guidance — local only
+/CLAUDE.md
+
 # Environment / local config (relay & discovery endpoints live here)
 .env
 .env.*

@@ -7,6 +7,12 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+rcgen.workspace = true
+blake3.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
