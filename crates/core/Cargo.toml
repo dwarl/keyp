@@ -7,6 +7,14 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+keyp-wire = { path = "../wire" }
+tokio = { workspace = true, features = ["io-util", "fs"] }
+blake3.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "fs"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

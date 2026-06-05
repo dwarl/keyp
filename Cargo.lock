@@ -407,6 +407,13 @@ version = "0.0.0"
 [[package]]
 name = "keyp-core"
 version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "keyp-wire",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "keyp-discovery-server"
