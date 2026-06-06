@@ -2,16 +2,21 @@
 
 Secure 1:1 peer-to-peer file transfer **by key, without entering an IP address**.
 
-You run `keyp send <path>`, share the printed key (`kp_…`), and the other side runs
-`keyp recv <key>` to receive the file — encrypted end-to-end, over QUIC.
+The goal: you run `keyp send <path>`, share the printed key, and the other side runs
+`keyp recv <key>` to receive the file — encrypted end-to-end, over QUIC, with no IP address typed in.
 
 Built from scratch in Rust on QUIC (`quinn`) with our own discovery server, relay server, NAT hole
 punching, and file protocol. No `iroh`/`sendme` dependency.
 
 ## Status
 
-Early development. See the staged roadmap in [`docs/ROADMAP.md`](docs/ROADMAP.md) and background
-research in [`docs/research/`](docs/research/README.md).
+Under active development, built in stages:
+
+- **S0 — scaffold & CI** ✅
+- **S1 — direct transport + file protocol** ✅ — encrypted, BLAKE3-verified file transfer between two
+  peers over QUIC (connecting by address for now)
+- **S2 — discovery + relay (connect by key, no IP)** — next
+- **S3 — NAT hole punching** · **S4 — productization** · **S5 — short codes + PAKE**
 
 ## Workspace layout
 
@@ -33,6 +38,22 @@ research in [`docs/research/`](docs/research/README.md).
 cargo build --workspace
 cargo test --workspace
 ```
+
+## Usage (S1: connecting by address)
+
+```sh
+# create this machine's identity and print its fingerprint
+keyp keygen
+
+# sender: serve a file and wait for one receiver
+keyp send ./video.mp4 --listen 0.0.0.0:4242
+
+# receiver: connect, preview, and download (verifying the BLAKE3 hash)
+keyp recv --connect 203.0.113.10:4242 --out ./downloads
+```
+
+The receiver prints the sender's fingerprint; compare it out-of-band to confirm the peer's identity.
+Connecting by a single shared key (no IP) arrives in S2.
 
 ## License
 
