@@ -28,6 +28,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }
 # Extract the SubjectPublicKeyInfo from a peer certificate to compute its fingerprint.
 x509-parser = "0.16"
+# CLI argument parsing and per-OS standard directories for storing the identity.
+clap = { version = "4", features = ["derive"] }
+directories = "5"
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

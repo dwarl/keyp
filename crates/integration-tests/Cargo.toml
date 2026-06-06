@@ -10,6 +10,11 @@ publish = false
 [dependencies]
 
 [dev-dependencies]
+keyp-identity = { path = "../identity" }
+keyp-transport = { path = "../transport" }
+keyp-core = { path = "../core" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

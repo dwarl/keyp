@@ -12,6 +12,14 @@ name = "keyp"
 path = "src/main.rs"
 
 [dependencies]
+keyp-identity = { path = "../identity" }
+keyp-transport = { path = "../transport" }
+keyp-core = { path = "../core" }
+keyp-wire = { path = "../wire" }
+clap.workspace = true
+directories.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true
