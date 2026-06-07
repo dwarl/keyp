@@ -1,0 +1,21 @@
+[Unit]
+Description=keyp relay server (encrypted QUIC packet forwarder)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Bind address for the relay (UDP/QUIC). Default is 0.0.0.0:7824 if unset.
+Environment=KEYP_RELAY_BIND=0.0.0.0:7824
+ExecStart=/usr/local/bin/keyp-relay
+Restart=on-failure
+RestartSec=2
+
+# Hardening: the relay needs no privileges, filesystem, or home.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

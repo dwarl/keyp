@@ -13,7 +13,11 @@ publish = false
 keyp-identity = { path = "../identity" }
 keyp-transport = { path = "../transport" }
 keyp-core = { path = "../core" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+keyp-wire = { path = "../wire" }
+keyp-magicsock = { path = "../magicsock" }
+keyp-relay-server = { path = "../relay-server" }
+keyp-discovery-server = { path = "../discovery-server" }
+tokio = { workspace = true }
 tempfile.workspace = true
 
 [lints]

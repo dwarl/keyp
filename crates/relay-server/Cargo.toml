@@ -10,7 +10,14 @@ authors.workspace = true
 name = "keyp-relay"
 path = "src/main.rs"
 
+[lib]
+name = "keyp_relay_server"
+path = "src/lib.rs"
+
 [dependencies]
+keyp-wire = { path = "../wire" }
+anyhow.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

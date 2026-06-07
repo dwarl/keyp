@@ -7,6 +7,14 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+keyp-wire = { path = "../wire" }
+quinn.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+keyp-transport = { path = "../transport" }
+keyp-identity = { path = "../identity" }
 
 [lints]
 workspace = true

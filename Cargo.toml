@@ -22,6 +22,9 @@ tempfile = "3"
 # format well suited to wire protocols.
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
+# Base32 for the human-shareable ticket string; big-array for 64-byte Ed25519 signatures.
+data-encoding = "2"
+serde-big-array = "0.5"
 # QUIC transport (quinn) over rustls, both pinned to the `ring` crypto backend used elsewhere.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -31,6 +34,9 @@ x509-parser = "0.16"
 # CLI argument parsing and per-OS standard directories for storing the identity.
 clap = { version = "4", features = ["derive"] }
 directories = "5"
+# Ed25519 signing/verification of discovery records (key imported from rcgen's PKCS#8).
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+getrandom = "0.2"
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

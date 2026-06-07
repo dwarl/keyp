@@ -10,7 +10,16 @@ authors.workspace = true
 name = "keyp-discovery"
 path = "src/main.rs"
 
+[lib]
+name = "keyp_discovery_server"
+path = "src/lib.rs"
+
 [dependencies]
+keyp-wire = { path = "../wire" }
+keyp-identity = { path = "../identity" }
+keyp-transport = { path = "../transport" }
+anyhow.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

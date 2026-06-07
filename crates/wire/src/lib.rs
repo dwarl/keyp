@@ -7,6 +7,10 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+pub mod discovery;
+pub mod relay;
+pub mod ticket;
+
 /// Wire protocol version. Bump on any incompatible change to the message formats.
 pub const PROTOCOL_VERSION: u16 = 1;
 

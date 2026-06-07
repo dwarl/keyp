@@ -15,7 +15,10 @@ Under active development, built in stages:
 - **S0 — scaffold & CI** ✅
 - **S1 — direct transport + file protocol** ✅ — encrypted, BLAKE3-verified file transfer between two
   peers over QUIC (connecting by address for now)
-- **S2 — discovery + relay (connect by key, no IP)** — next
+- **S2 — discovery + relay (connect by key, no IP)** ✅ *(code complete)* — own discovery + relay
+  servers, a custom `AsyncUdpSocket` (magicsock) tunnelling QUIC through the relay, strict identity
+  pinning from the key, and an end-to-end "transfer by key" test. Deploying the servers and the real
+  two-NAT acceptance run are the remaining manual steps — see [`deploy/README.md`](deploy/README.md).
 - **S3 — NAT hole punching** · **S4 — productization** · **S5 — short codes + PAKE**
 
 ## Workspace layout
@@ -39,21 +42,32 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-## Usage (S1: connecting by address)
+## Usage (S2: connecting by key)
+
+Point both peers at your discovery + relay servers (see [`deploy/README.md`](deploy/README.md) and
+`.env.example`), then:
 
 ```sh
-# create this machine's identity and print its fingerprint
-keyp keygen
+export KEYP_DISCOVERY_URL=your-vps.example.com:8443
+export KEYP_RELAY_URL=your-vps.example.com:7824
 
-# sender: serve a file and wait for one receiver
-keyp send ./video.mp4 --listen 0.0.0.0:4242
+# sender: prints a key like  kp_…  and serves one receiver through the relay
+keyp send ./video.mp4
 
-# receiver: connect, preview, and download (verifying the BLAKE3 hash)
-keyp recv --connect 203.0.113.10:4242 --out ./downloads
+# receiver: knows only the key — no IP
+keyp recv kp_…  --out ./downloads --yes
 ```
 
-The receiver prints the sender's fingerprint; compare it out-of-band to confirm the peer's identity.
-Connecting by a single shared key (no IP) arrives in S2.
+The receiver verifies the sender's identity cryptographically against the key (strict pinning), and
+the file is BLAKE3-verified on arrival. All traffic is relayed, so it works behind any NAT.
+
+### Usage (S1: direct, by address — dev/LAN)
+
+```sh
+keyp keygen                                    # create + print this machine's identity
+keyp send ./video.mp4 --listen 0.0.0.0:4242    # sender
+keyp recv --connect 203.0.113.10:4242 --out ./downloads   # receiver
+```
 
 ## License
 

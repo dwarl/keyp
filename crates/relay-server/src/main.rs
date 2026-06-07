@@ -1,10 +1,16 @@
-//! keyp relay server.
-//!
-//! Forwards encrypted QUIC packets between two peers registered under the same session id, acts as
-//! the rendezvous point, and reports peers' reflexive (external) addresses for hole punching. It
-//! never sees plaintext. Skeleton for the S0 scaffold; implementation lands in S2 (forwarding) and
-//! S3 (reflexive-address reporting).
+//! keyp relay server binary: binds `KEYP_RELAY_BIND` and runs the forwarding loop.
 
-fn main() {
-    println!("keyp-relay {} (skeleton)", env!("CARGO_PKG_VERSION"));
+use anyhow::{Context, Result};
+use tokio::net::UdpSocket;
+
+const DEFAULT_BIND: &str = "0.0.0.0:7824";
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let bind = std::env::var("KEYP_RELAY_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
+    let socket = UdpSocket::bind(&bind)
+        .await
+        .with_context(|| format!("binding relay UDP socket on {bind}"))?;
+    println!("keyp-relay listening on {}", socket.local_addr()?);
+    keyp_relay_server::run(socket).await
 }

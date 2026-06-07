@@ -10,6 +10,8 @@ authors.workspace = true
 serde.workspace = true
 postcard.workspace = true
 anyhow.workspace = true
+data-encoding.workspace = true
+serde-big-array.workspace = true
 
 [lints]
 workspace = true

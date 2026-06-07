@@ -1,9 +1,10 @@
 //! QUIC transport wiring built on `quinn` + `rustls`, using the node's self-signed identity
 //! certificate.
 //!
-//! The sender runs a [`Server`] (QUIC server); the receiver uses [`connect`] (QUIC client). For
-//! stage S1 the client accepts any server certificate (trust on first use) and reads the peer's
-//! fingerprint from the presented certificate; strict pinning against a ticket arrives in S2.
+//! The sender runs a [`Server`] (QUIC server); the receiver uses [`connect`] (QUIC client). The
+//! dev/LAN path ([`connect`]) accepts any server certificate (trust on first use) and reads the
+//! peer's fingerprint from the presented certificate; the by-key path ([`connect_on`]) instead
+//! pins the peer's identity fingerprint from the ticket and rejects any mismatch.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,6 +30,21 @@ impl Server {
         Ok(Self { endpoint })
     }
 
+    /// Bind a server endpoint on an externally-provided socket (e.g. magicsock).
+    pub fn bind_on(socket: Arc<dyn quinn::AsyncUdpSocket>, identity: &Identity) -> Result<Self> {
+        let (cert_der, key_der) = identity.quic_certificate()?;
+        let runtime = quinn::default_runtime().context("no async runtime available")?;
+        let mut server_config = server_config(cert_der, key_der)?;
+        server_config.transport_config(relay_transport_config());
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            runtime,
+        )?;
+        Ok(Self { endpoint })
+    }
+
     /// The actual local address (useful when binding to port 0).
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.endpoint.local_addr()?)
@@ -49,6 +65,33 @@ pub async fn connect(addr: SocketAddr) -> Result<Connection> {
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?;
     endpoint.set_default_client_config(client_config()?);
     let connection = endpoint.connect(addr, "keyp")?.await?;
+    Ok(Connection {
+        inner: connection,
+        _endpoint: Some(endpoint),
+    })
+}
+
+/// Connect over an externally-provided socket, pinning the server's identity fingerprint.
+///
+/// `synthetic_addr` is the address quinn associates with the peer; over a real socket it is the
+/// server's address, over magicsock it is a fixed synthetic address. `pinned` is the expected
+/// identity fingerprint (from the ticket); the handshake fails if the presented cert does not match.
+pub async fn connect_on(
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    synthetic_addr: SocketAddr,
+    pinned: [u8; 32],
+) -> Result<Connection> {
+    let runtime = quinn::default_runtime().context("no async runtime available")?;
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        runtime,
+    )?;
+    let mut client_config = client_config_pinned(pinned)?;
+    client_config.transport_config(relay_transport_config());
+    endpoint.set_default_client_config(client_config);
+    let connection = endpoint.connect(synthetic_addr, "keyp")?.await?;
     Ok(Connection {
         inner: connection,
         _endpoint: Some(endpoint),
@@ -84,14 +127,18 @@ impl Connection {
     }
 }
 
-/// Compute the identity fingerprint of a certificate: BLAKE3 of its SubjectPublicKeyInfo.
+/// Raw identity fingerprint of a certificate: BLAKE3 of its SubjectPublicKeyInfo.
 ///
-/// This matches [`Identity::fingerprint`](keyp_identity::Identity::fingerprint), which hashes the
-/// same SPKI bytes, so the receiver can recognize the sender.
-fn fingerprint_from_certificate(cert: &CertificateDer<'_>) -> Option<String> {
+/// Matches [`Identity::id_fingerprint`](keyp_identity::Identity::id_fingerprint).
+fn fingerprint_bytes_from_certificate(cert: &CertificateDer<'_>) -> Option<[u8; 32]> {
     let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).ok()?;
+    Some(*blake3::hash(parsed.tbs_certificate.subject_pki.raw).as_bytes())
+}
+
+/// Hex form of [`fingerprint_bytes_from_certificate`], matching [`Identity::fingerprint`].
+fn fingerprint_from_certificate(cert: &CertificateDer<'_>) -> Option<String> {
     Some(
-        blake3::hash(parsed.tbs_certificate.subject_pki.raw)
+        blake3::Hash::from(fingerprint_bytes_from_certificate(cert)?)
             .to_hex()
             .to_string(),
     )
@@ -99,6 +146,20 @@ fn fingerprint_from_certificate(cert: &CertificateDer<'_>) -> Option<String> {
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Transport config for the relay path: magicsock prepends a 17-byte header (1 tag + 16-byte
+/// session id) to every QUIC datagram. QUIC forces a 1200-byte floor on the initial MTU, so we
+/// keep 1200 (outer datagram ≤ 1217, fine on any path ≥ 1280) and cap MTU discovery so a probed
+/// inner packet plus the header never exceeds a conservative 1452-byte outer datagram.
+fn relay_transport_config() -> Arc<quinn::TransportConfig> {
+    const RELAY_HEADER: u16 = 17;
+    const SAFE_OUTER_MTU: u16 = 1452;
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.upper_bound(SAFE_OUTER_MTU - RELAY_HEADER);
+    let mut config = quinn::TransportConfig::default();
+    config.initial_mtu(1200).mtu_discovery_config(Some(mtud));
+    Arc::new(config)
 }
 
 fn server_config(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<quinn::ServerConfig> {
@@ -131,6 +192,22 @@ fn client_config() -> Result<quinn::ClientConfig> {
     )))
 }
 
+fn client_config_pinned(pinned: [u8; 32]) -> Result<quinn::ClientConfig> {
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedServerCert {
+            provider: provider(),
+            pinned,
+        }))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+
+    Ok(quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(crypto)?,
+    )))
+}
+
 /// A TLS verifier that accepts any server certificate (trust on first use for S1).
 #[derive(Debug)]
 struct AcceptAnyServerCert {
@@ -146,6 +223,69 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A TLS verifier that checks the standard handshake signature AND pins the peer's identity
+/// fingerprint to an expected value (from the ticket). This replaces S1's trust-on-first-use.
+#[derive(Debug)]
+struct PinnedServerCert {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    pinned: [u8; 32],
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedServerCert {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let fingerprint = fingerprint_bytes_from_certificate(end_entity).ok_or(
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding),
+        )?;
+        if fingerprint != self.pinned {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -230,5 +370,67 @@ mod tests {
         assert_eq!(conn.peer_fingerprint().as_deref(), Some(expected.as_str()));
 
         server_task.await.unwrap();
+    }
+
+    /// Wrap a fresh loopback UDP socket as an abstract socket, the way magicsock will later.
+    fn abstract_loopback_socket() -> Arc<dyn quinn::AsyncUdpSocket> {
+        let runtime = quinn::default_runtime().unwrap();
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        runtime.wrap_udp_socket(std_sock).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pinned_client_connects_to_matching_server_over_abstract_socket() {
+        let identity = Identity::generate().unwrap();
+        let pinned = identity.id_fingerprint();
+
+        let server = Server::bind_on(abstract_loopback_socket(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let data = recv.read_to_end(1024).await.unwrap();
+            send.write_all(&data).await.unwrap();
+            send.finish().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let conn = connect_on(abstract_loopback_socket(), addr, pinned)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"ping").await.unwrap();
+        send.finish().unwrap();
+        let echoed = recv.read_to_end(1024).await.unwrap();
+        assert_eq!(echoed, b"ping");
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_client_rejects_a_different_identity() {
+        let server_identity = Identity::generate().unwrap();
+        let wrong_pin = Identity::generate().unwrap().id_fingerprint();
+
+        let server = Server::bind_on(abstract_loopback_socket(), &server_identity).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let _ = server.accept().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_on(abstract_loopback_socket(), addr, wrong_pin),
+        )
+        .await;
+        assert!(
+            result.is_err() || result.unwrap().is_err(),
+            "connecting with a wrong pin must fail"
+        );
+
+        server_task.abort();
     }
 }

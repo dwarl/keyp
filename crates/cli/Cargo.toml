@@ -16,9 +16,12 @@ keyp-identity = { path = "../identity" }
 keyp-transport = { path = "../transport" }
 keyp-core = { path = "../core" }
 keyp-wire = { path = "../wire" }
+keyp-magicsock = { path = "../magicsock" }
 clap.workspace = true
 directories.workspace = true
 anyhow.workspace = true
+getrandom.workspace = true
+quinn.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

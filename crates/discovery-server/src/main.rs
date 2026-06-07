@@ -1,8 +1,19 @@
-//! keyp discovery server.
-//!
-//! Maps a sender's key/session to the relay and session id needed to reach them, storing records
-//! signed by the sender's Ed25519 key. Skeleton for the S0 scaffold; implementation lands in S2.
+//! keyp discovery server binary: binds `KEYP_DISCOVERY_BIND` and serves the directory.
 
-fn main() {
-    println!("keyp-discovery {} (skeleton)", env!("CARGO_PKG_VERSION"));
+use anyhow::{Context, Result};
+use keyp_identity::Identity;
+use keyp_transport::Server;
+
+const DEFAULT_BIND: &str = "0.0.0.0:8443";
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let bind = std::env::var("KEYP_DISCOVERY_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
+    let identity = Identity::generate()?;
+    let server = Server::bind(
+        bind.parse().context("invalid KEYP_DISCOVERY_BIND")?,
+        &identity,
+    )?;
+    println!("keyp-discovery listening on {}", server.local_addr()?);
+    keyp_discovery_server::run(server).await
 }
