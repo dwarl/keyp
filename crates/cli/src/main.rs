@@ -7,6 +7,7 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -89,6 +90,31 @@ fn keygen() -> Result<()> {
 
 // ---- by key (S2) -------------------------------------------------------------------------------
 
+/// Report whether traffic is flowing over the relay or a direct (hole-punched) path, and announce
+/// transitions. Runs until aborted by the caller.
+fn spawn_path_watcher(magic: Arc<MagicSocket>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut direct = magic.active_direct().is_some();
+        if direct {
+            println!("path: direct (peer-to-peer)");
+        } else {
+            println!("path: relayed (trying for a direct connection in the background...)");
+        }
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let now = magic.active_direct().is_some();
+            if now != direct {
+                if now {
+                    println!("path: direct (upgraded to a peer-to-peer connection)");
+                } else {
+                    println!("path: relayed (direct connection lost; falling back)");
+                }
+                direct = now;
+            }
+        }
+    })
+}
+
 async fn send_by_key(path: PathBuf) -> Result<()> {
     let identity = load_or_generate()?;
     let relay_url = env_var("KEYP_RELAY_URL")?;
@@ -100,7 +126,7 @@ async fn send_by_key(path: PathBuf) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("generating a session id: {e}"))?;
 
     let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A).await?;
-    let server = Server::bind_on(magic, &identity)?;
+    let server = Server::bind_on(magic.clone(), &identity)?;
 
     let now = now_unix()?;
     let record = Record {
@@ -131,8 +157,10 @@ async fn send_by_key(path: PathBuf) -> Result<()> {
     println!("waiting for the receiver — keep this running until the transfer completes...");
 
     let connection = server.accept().await?;
+    let watcher = spawn_path_watcher(magic.clone());
     let (mut tx, mut rx) = connection.accept_bi().await?;
     send_file(&mut tx, &mut rx, &path).await?;
+    watcher.abort();
     println!("done.");
 
     // Single-use: best-effort unpublish so the key cannot be resolved again.
@@ -172,13 +200,16 @@ async fn recv_by_key(ticket_str: String, out: PathBuf, yes: bool) -> Result<()> 
 
     let relay_addr = resolve(&signed.record.relay_addr).await?;
     let magic = MagicSocket::connect_via_relay(relay_addr, ticket.session_id, Role::B).await?;
-    let connection = connect_on(magic, SYNTHETIC_PEER_ADDR, ticket.id_fingerprint)
+    let connection = connect_on(magic.clone(), SYNTHETIC_PEER_ADDR, ticket.id_fingerprint)
         .await
         .context("connecting to the sender (identity mismatch or sender offline)")?;
     println!("connected to the sender (identity verified)");
 
+    let watcher = spawn_path_watcher(magic.clone());
     let (mut tx, mut rx) = connection.open_bi().await?;
-    receive_and_report(&mut tx, &mut rx, &out, yes).await
+    let result = receive_and_report(&mut tx, &mut rx, &out, yes).await;
+    watcher.abort();
+    result
 }
 
 /// One discovery request/response over a fresh QUIC connection (TOFU — discovery is untrusted).

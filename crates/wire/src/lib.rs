@@ -4,15 +4,47 @@
 //! versioned via [`PROTOCOL_VERSION`] so incompatible peers can be rejected explicitly. Messages
 //! are encoded with postcard, a compact binary format.
 
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub mod discovery;
+pub mod ice;
 pub mod relay;
 pub mod ticket;
 
 /// Wire protocol version. Bump on any incompatible change to the message formats.
 pub const PROTOCOL_VERSION: u16 = 1;
+
+/// A socket address in an explicit, version-stable wire form.
+///
+/// `std::net::SocketAddr` does serialize under postcard, but its binary shape is an internal serde
+/// detail; for a wire protocol we encode the bytes ourselves (same rationale as the hand-framed
+/// relay `Data` frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireAddr {
+    V4([u8; 4], u16),
+    V6([u8; 16], u16),
+}
+
+impl From<SocketAddr> for WireAddr {
+    fn from(a: SocketAddr) -> Self {
+        match a {
+            SocketAddr::V4(v4) => WireAddr::V4(v4.ip().octets(), v4.port()),
+            SocketAddr::V6(v6) => WireAddr::V6(v6.ip().octets(), v6.port()),
+        }
+    }
+}
+
+impl From<WireAddr> for SocketAddr {
+    fn from(w: WireAddr) -> Self {
+        match w {
+            WireAddr::V4(ip, port) => SocketAddr::from((Ipv4Addr::from(ip), port)),
+            WireAddr::V6(ip, port) => SocketAddr::from((Ipv6Addr::from(ip), port)),
+        }
+    }
+}
 
 /// Metadata describing one file being offered for transfer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,5 +124,23 @@ mod tests {
     fn version_compatibility_is_exact_for_now() {
         assert!(is_compatible(PROTOCOL_VERSION));
         assert!(!is_compatible(PROTOCOL_VERSION + 1));
+    }
+
+    #[test]
+    fn wire_addr_round_trips_v4_through_socketaddr() {
+        let sa: std::net::SocketAddr = "203.0.113.7:7824".parse().unwrap();
+        let w: WireAddr = sa.into();
+        assert_eq!(std::net::SocketAddr::from(w), sa);
+        let bytes = postcard::to_allocvec(&w).unwrap();
+        assert_eq!(postcard::from_bytes::<WireAddr>(&bytes).unwrap(), w);
+    }
+
+    #[test]
+    fn wire_addr_round_trips_v6_through_socketaddr() {
+        let sa: std::net::SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let w: WireAddr = sa.into();
+        assert_eq!(std::net::SocketAddr::from(w), sa);
+        let bytes = postcard::to_allocvec(&w).unwrap();
+        assert_eq!(postcard::from_bytes::<WireAddr>(&bytes).unwrap(), w);
     }
 }

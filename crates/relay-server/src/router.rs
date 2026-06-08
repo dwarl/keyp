@@ -68,7 +68,13 @@ impl Relay {
         match frame {
             RelayFrame::Register(body) => {
                 self.register(body.session_id, body.role, src, now);
-                Action::Drop
+                // Tell the peer the address we observed it from (server-reflexive candidate).
+                let bytes = RelayFrame::Reflexive {
+                    observed: src.into(),
+                }
+                .encode()
+                .expect("Reflexive frame always encodes");
+                Action::Forward { to: src, bytes }
             }
             RelayFrame::Data { session_id, .. } => match self.other_peer(&session_id, src) {
                 Some(to) => Action::Forward {
@@ -77,6 +83,15 @@ impl Relay {
                 },
                 None => Action::Drop,
             },
+            RelayFrame::Signal { session_id, .. } => match self.other_peer(&session_id, src) {
+                Some(to) => Action::Forward {
+                    to,
+                    bytes: datagram.to_vec(),
+                },
+                None => Action::Drop,
+            },
+            // A peer never sends us a Reflexive frame; ignore it.
+            RelayFrame::Reflexive { .. } => Action::Drop,
         }
     }
 
@@ -149,6 +164,14 @@ mod tests {
         .encode()
         .unwrap()
     }
+    fn signal(sid: [u8; 16], payload: &[u8]) -> Vec<u8> {
+        RelayFrame::Signal {
+            session_id: sid,
+            payload: payload.to_vec(),
+        }
+        .encode()
+        .unwrap()
+    }
 
     #[test]
     fn forwards_data_between_two_registered_peers() {
@@ -156,8 +179,9 @@ mod tests {
         let sid = [1u8; 16];
         let now = Instant::now();
         let (a, b) = (addr(1111), addr(2222));
-        assert_eq!(r.handle(a, &reg(sid, Role::A), now), Action::Drop);
-        assert_eq!(r.handle(b, &reg(sid, Role::B), now), Action::Drop);
+        // register both peers (each register now returns a reflexive report; ignore it here)
+        r.handle(a, &reg(sid, Role::A), now);
+        r.handle(b, &reg(sid, Role::B), now);
 
         let payload = b"hello";
         assert_eq!(
@@ -170,6 +194,54 @@ mod tests {
         match r.handle(b, &data(sid, payload), now) {
             Action::Forward { to, .. } => assert_eq!(to, a),
             Action::Drop => panic!("expected forward"),
+        }
+    }
+
+    #[test]
+    fn forwards_signal_to_the_other_peer() {
+        let mut r = Relay::new();
+        let sid = [5u8; 16];
+        let now = Instant::now();
+        let (a, b) = (addr(1111), addr(2222));
+        r.handle(a, &reg(sid, Role::A), now);
+        r.handle(b, &reg(sid, Role::B), now);
+
+        let payload = b"candidates";
+        match r.handle(a, &signal(sid, payload), now) {
+            Action::Forward { to, bytes } => {
+                assert_eq!(to, b);
+                assert_eq!(bytes, signal(sid, payload));
+            }
+            Action::Drop => panic!("expected the signal to be forwarded to peer B"),
+        }
+    }
+
+    #[test]
+    fn drops_signal_when_the_other_peer_is_missing() {
+        let mut r = Relay::new();
+        let sid = [6u8; 16];
+        let now = Instant::now();
+        r.handle(addr(1), &reg(sid, Role::A), now);
+        assert_eq!(r.handle(addr(1), &signal(sid, b"x"), now), Action::Drop);
+    }
+
+    #[test]
+    fn register_returns_a_reflexive_report_to_the_registrant() {
+        let mut r = Relay::new();
+        let sid = [1u8; 16];
+        let me = addr(40000);
+        let action = r.handle(me, &reg(sid, Role::A), Instant::now());
+        match action {
+            Action::Forward { to, bytes } => {
+                assert_eq!(to, me, "reflexive report goes back to the registrant");
+                match RelayFrame::decode(&bytes).unwrap() {
+                    RelayFrame::Reflexive { observed } => {
+                        assert_eq!(std::net::SocketAddr::from(observed), me);
+                    }
+                    other => panic!("expected a Reflexive frame, got {other:?}"),
+                }
+            }
+            Action::Drop => panic!("register should now return a reflexive report"),
         }
     }
 

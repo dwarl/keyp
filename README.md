@@ -19,7 +19,11 @@ Under active development, built in stages:
   servers, a custom `AsyncUdpSocket` (magicsock) tunnelling QUIC through the relay, strict identity
   pinning from the key, and an end-to-end "transfer by key" test. Deploying the servers and the real
   two-NAT acceptance run are the remaining manual steps — see [`deploy/README.md`](deploy/README.md).
-- **S3 — NAT hole punching** · **S4 — productization** · **S5 — short codes + PAKE**
+- **S3 — NAT hole punching** ✅ *(code complete)* — ICE-like connectivity checks over the relay,
+  server-reflexive candidates, and a transparent relay→direct path upgrade (relay stays as the
+  fallback for symmetric NATs). Proven in-repo against a faithful in-memory NAT simulator
+  (full-cone → direct; symmetric → relayed); the real two-NAT acceptance run remains a manual step.
+- **S4 — productization** · **S5 — short codes + PAKE**
 
 ## Workspace layout
 
@@ -59,7 +63,9 @@ keyp recv kp_…  --out ./downloads --yes
 ```
 
 The receiver verifies the sender's identity cryptographically against the key (strict pinning), and
-the file is BLAKE3-verified on arrival. All traffic is relayed, so it works behind any NAT.
+the file is BLAKE3-verified on arrival. The transfer starts over the relay (so it works behind any
+NAT) and transparently upgrades to a direct peer-to-peer path when the NATs allow it, falling back
+to the relay otherwise. `keyp` prints the current `path: relayed` / `path: direct` as it goes.
 
 ### Usage (S1: direct, by address — dev/LAN)
 
