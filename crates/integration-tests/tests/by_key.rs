@@ -83,7 +83,9 @@ async fn file_transfers_by_key_through_relay_and_discovery() {
     let sender_task = tokio::spawn(async move {
         let conn = server.accept().await.unwrap();
         let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
-        send_file(&mut tx, &mut rx, &send_src, |_| {}).await.unwrap();
+        send_file(&mut tx, &mut rx, &send_src, |_| {})
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await;
     });
 
@@ -109,7 +111,10 @@ async fn file_transfers_by_key_through_relay_and_discovery() {
         let conn = connect_on(magic_b, SYNTHETIC_PEER_ADDR, pin).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
         let accept = |_offer: &FileEntry| true;
-        let path = match receive_file(&mut tx, &mut rx, &out, accept, |_| {}).await.unwrap() {
+        let path = match receive_file(&mut tx, &mut rx, &out, accept, |_| {})
+            .await
+            .unwrap()
+        {
             ReceiveResult::Completed { path, verified, .. } => {
                 assert!(verified, "BLAKE3 verification failed");
                 path
