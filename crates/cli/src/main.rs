@@ -8,11 +8,12 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use keyp_core::{receive_file, send_file, ReceiveResult};
+use keyp_core::{receive_file, send_file, ReceiveResult, SendOutcome};
 use keyp_identity::Identity;
 use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
 use keyp_transport::{connect, connect_on, Server};
@@ -60,10 +61,53 @@ enum Command {
     },
 }
 
+/// A CLI failure with a category that maps to a process exit code.
+enum CliError {
+    Usage(String),          // 2 — bad invocation / missing configuration
+    Network(anyhow::Error), // 3 — relay/discovery/peer unreachable
+    Verification,           // 4 — received bytes failed the BLAKE3 check
+    Declined,               // 5 — receiver declined the transfer
+    NotFound,               // 6 — key not found or expired
+    Other(anyhow::Error),   // 1 — anything else
+}
+
+impl CliError {
+    fn code(&self) -> u8 {
+        match self {
+            CliError::Other(_) => 1,
+            CliError::Usage(_) => 2,
+            CliError::Network(_) => 3,
+            CliError::Verification => 4,
+            CliError::Declined => 5,
+            CliError::NotFound => 6,
+        }
+    }
+
+    fn report(&self) {
+        let msg = match self {
+            CliError::Usage(m) => format!("usage: {m}"),
+            CliError::Network(e) => format!("network error: {e:#}"),
+            CliError::Verification => {
+                "integrity check failed: the received file did not match its hash".to_string()
+            }
+            CliError::Declined => "the receiver declined the transfer".to_string(),
+            CliError::NotFound => "key not found or expired; ask the sender to re-send".to_string(),
+            CliError::Other(e) => format!("error: {e:#}"),
+        };
+        eprintln!("{msg}");
+    }
+}
+
+impl From<anyhow::Error> for CliError {
+    fn from(e: anyhow::Error) -> Self {
+        CliError::Other(e)
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Keygen => keygen(),
+async fn main() {
+    let result = match Cli::parse().command {
+        Command::Keygen => keygen().map_err(CliError::from),
         Command::Send { path, listen } => match listen {
             Some(addr) => send_direct(path, addr).await,
             None => send_by_key(path).await,
@@ -76,8 +120,14 @@ async fn main() -> Result<()> {
         } => match (connect, ticket) {
             (Some(addr), _) => recv_direct(addr, out, yes).await,
             (None, Some(key)) => recv_by_key(key, out, yes).await,
-            (None, None) => bail!("provide a kp_ key, or use --connect <addr> for direct mode"),
+            (None, None) => Err(CliError::Usage(
+                "provide a kp_ key, or use --connect <addr> for direct mode".to_string(),
+            )),
         },
+    };
+    if let Err(e) = result {
+        e.report();
+        std::process::exit(e.code() as i32);
     }
 }
 
@@ -88,44 +138,59 @@ fn keygen() -> Result<()> {
     Ok(())
 }
 
+// ---- progress bar helpers ----------------------------------------------------------------------
+
+/// A handle shared between the transfer task and the path watcher: the active progress bar.
+type BarSlot = Arc<StdMutex<Option<indicatif::ProgressBar>>>;
+
+/// Create a byte-level progress bar showing transferred/total, speed, ETA, and a trailing message.
+fn progress_bar(total: u64) -> indicatif::ProgressBar {
+    let pb = indicatif::ProgressBar::new(total);
+    pb.set_style(
+        indicatif::ProgressStyle::with_template(
+            "{bar:30} {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}",
+        )
+        .expect("valid template")
+        .progress_chars("=>-"),
+    );
+    pb
+}
+
 // ---- by key (S2) -------------------------------------------------------------------------------
 
-/// Report whether traffic is flowing over the relay or a direct (hole-punched) path, and announce
-/// transitions. Runs until aborted by the caller.
-fn spawn_path_watcher(magic: Arc<MagicSocket>) -> tokio::task::JoinHandle<()> {
+/// Poll the active transport path every 300 ms and update the progress bar's trailing message.
+/// Runs until aborted by the caller.
+fn spawn_path_watcher(magic: Arc<MagicSocket>, bar: BarSlot) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut direct = magic.active_direct().is_some();
-        if direct {
-            println!("path: direct (peer-to-peer)");
-        } else {
-            println!("path: relayed (trying for a direct connection in the background...)");
-        }
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let now = magic.active_direct().is_some();
-            if now != direct {
-                if now {
-                    println!("path: direct (upgraded to a peer-to-peer connection)");
-                } else {
-                    println!("path: relayed (direct connection lost; falling back)");
-                }
-                direct = now;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let label = if magic.active_direct().is_some() {
+                "path: direct"
+            } else {
+                "path: relayed"
+            };
+            if let Some(pb) = bar.lock().unwrap().as_ref() {
+                pb.set_message(label);
             }
         }
     })
 }
 
-async fn send_by_key(path: PathBuf) -> Result<()> {
+async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
     let identity = load_or_generate()?;
     let relay_url = env_var("KEYP_RELAY_URL")?;
-    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?).await?;
-    let relay_addr = resolve(&relay_url).await?;
+    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?)
+        .await
+        .map_err(CliError::Network)?;
+    let relay_addr = resolve(&relay_url).await.map_err(CliError::Network)?;
 
     let mut session_id = [0u8; 16];
     getrandom::getrandom(&mut session_id)
         .map_err(|e| anyhow::anyhow!("generating a session id: {e}"))?;
 
-    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A).await?;
+    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
+        .await
+        .map_err(CliError::Network)?;
     let server = Server::bind_on(magic.clone(), &identity)?;
 
     let now = now_unix()?;
@@ -141,9 +206,16 @@ async fn send_by_key(path: PathBuf) -> Result<()> {
         signing_key: identity.verifying_key(),
         record,
     };
-    match discovery_request(discovery_addr, DiscoveryRequest::Publish { record: signed }).await? {
+    match discovery_request(discovery_addr, DiscoveryRequest::Publish { record: signed })
+        .await
+        .map_err(CliError::Network)?
+    {
         DiscoveryResponse::PublishOk => {}
-        other => bail!("discovery rejected publish: {other:?}"),
+        other => {
+            return Err(CliError::Other(anyhow::anyhow!(
+                "discovery rejected publish: {other:?}"
+            )))
+        }
     }
 
     let ticket = Ticket {
@@ -156,12 +228,25 @@ async fn send_by_key(path: PathBuf) -> Result<()> {
     println!("key: {ticket}");
     println!("waiting for the receiver — keep this running until the transfer completes...");
 
-    let connection = server.accept().await?;
-    let watcher = spawn_path_watcher(magic.clone());
-    let (mut tx, mut rx) = connection.accept_bi().await?;
-    send_file(&mut tx, &mut rx, &path).await?;
+    let connection = server.accept().await.map_err(CliError::Network)?;
+
+    let total = std::fs::metadata(&path)
+        .map_err(|e| CliError::Other(e.into()))?
+        .len();
+    let bar: BarSlot = Arc::new(StdMutex::new(Some(progress_bar(total))));
+    // ProgressBar is Arc-backed; this clone is a second handle to the same bar (one for the watcher slot, one for the send closure).
+    let pb = bar.lock().unwrap().clone().unwrap();
+    let watcher = spawn_path_watcher(magic.clone(), bar.clone());
+    let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
+    let outcome = send_file(&mut tx, &mut rx, &path, |n| pb.set_position(n)).await;
     watcher.abort();
-    println!("done.");
+    match outcome? {
+        SendOutcome::Completed => pb.finish_with_message("done"),
+        SendOutcome::Declined => {
+            pb.finish_and_clear();
+            return Err(CliError::Declined);
+        }
+    }
 
     // Single-use: best-effort unpublish so the key cannot be resolved again.
     let sig = identity.sign(&unpublish_signing_bytes(
@@ -180,9 +265,17 @@ async fn send_by_key(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn recv_by_key(ticket_str: String, out: PathBuf, yes: bool) -> Result<()> {
-    let ticket = Ticket::decode(&ticket_str).context("invalid key")?;
-    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?).await?;
+async fn recv_by_key(
+    ticket_str: String,
+    out: PathBuf,
+    yes: bool,
+) -> std::result::Result<(), CliError> {
+    let ticket = Ticket::decode(&ticket_str)
+        .context("invalid key")
+        .map_err(CliError::Other)?;
+    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?)
+        .await
+        .map_err(CliError::Network)?;
 
     let signed = match discovery_request(
         discovery_addr,
@@ -191,23 +284,34 @@ async fn recv_by_key(ticket_str: String, out: PathBuf, yes: bool) -> Result<()> 
             session_id: ticket.session_id,
         },
     )
-    .await?
+    .await
+    .map_err(CliError::Network)?
     {
         DiscoveryResponse::Resolved { record } => record,
-        DiscoveryResponse::NotFound => bail!("key not found or expired; ask the sender to re-send"),
-        other => bail!("discovery error: {other:?}"),
+        DiscoveryResponse::NotFound => return Err(CliError::NotFound),
+        other => {
+            return Err(CliError::Other(anyhow::anyhow!(
+                "discovery error: {other:?}"
+            )))
+        }
     };
 
-    let relay_addr = resolve(&signed.record.relay_addr).await?;
-    let magic = MagicSocket::connect_via_relay(relay_addr, ticket.session_id, Role::B).await?;
+    let relay_addr = resolve(&signed.record.relay_addr)
+        .await
+        .map_err(CliError::Network)?;
+    let magic = MagicSocket::connect_via_relay(relay_addr, ticket.session_id, Role::B)
+        .await
+        .map_err(CliError::Network)?;
     let connection = connect_on(magic.clone(), SYNTHETIC_PEER_ADDR, ticket.id_fingerprint)
         .await
-        .context("connecting to the sender (identity mismatch or sender offline)")?;
+        .context("connecting to the sender (identity mismatch or sender offline)")
+        .map_err(CliError::Network)?;
     println!("connected to the sender (identity verified)");
 
-    let watcher = spawn_path_watcher(magic.clone());
-    let (mut tx, mut rx) = connection.open_bi().await?;
-    let result = receive_and_report(&mut tx, &mut rx, &out, yes).await;
+    let bar: BarSlot = Arc::new(StdMutex::new(None));
+    let watcher = spawn_path_watcher(magic.clone(), bar.clone());
+    let (mut tx, mut rx) = connection.open_bi().await.map_err(CliError::Network)?;
+    let result = receive_and_report(&mut tx, &mut rx, &out, yes, bar).await;
     watcher.abort();
     result
 }
@@ -227,41 +331,80 @@ async fn discovery_request(
 
 // ---- direct (S1 dev/LAN) -----------------------------------------------------------------------
 
-async fn send_direct(path: PathBuf, listen: SocketAddr) -> Result<()> {
+async fn send_direct(path: PathBuf, listen: SocketAddr) -> std::result::Result<(), CliError> {
     let identity = load_or_generate()?;
     let server = Server::bind(listen, &identity)?;
     println!("listening on {}", server.local_addr()?);
     println!("your fingerprint: {}", identity.fingerprint());
     println!("waiting for the receiver to connect...");
 
-    let connection = server.accept().await?;
-    let (mut tx, mut rx) = connection.accept_bi().await?;
-    send_file(&mut tx, &mut rx, &path).await?;
-    println!("done.");
+    let total = std::fs::metadata(&path)
+        .map_err(|e| CliError::Other(e.into()))?
+        .len();
+    let pb = progress_bar(total);
+    let connection = server.accept().await.map_err(CliError::Network)?;
+    let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
+    match send_file(&mut tx, &mut rx, &path, |n| pb.set_position(n)).await? {
+        SendOutcome::Completed => pb.finish_with_message("done"),
+        SendOutcome::Declined => {
+            pb.finish_and_clear();
+            return Err(CliError::Declined);
+        }
+    }
     Ok(())
 }
 
-async fn recv_direct(addr: SocketAddr, out: PathBuf, yes: bool) -> Result<()> {
-    let connection = connect(addr).await?;
+async fn recv_direct(
+    addr: SocketAddr,
+    out: PathBuf,
+    yes: bool,
+) -> std::result::Result<(), CliError> {
+    let connection = connect(addr).await.map_err(CliError::Network)?;
     match connection.peer_fingerprint() {
         Some(fp) => println!("sender fingerprint: {fp}"),
         None => println!("warning: sender presented no certificate"),
     }
-    let (mut tx, mut rx) = connection.open_bi().await?;
-    receive_and_report(&mut tx, &mut rx, &out, yes).await
+    let (mut tx, mut rx) = connection.open_bi().await.map_err(CliError::Network)?;
+    receive_and_report(&mut tx, &mut rx, &out, yes, Arc::new(StdMutex::new(None))).await
 }
 
 // ---- shared ------------------------------------------------------------------------------------
 
+/// Receive a file, showing a progress bar after the offer is accepted.
+///
+/// The bar is lazily inserted into `bar` inside `decide` so the path watcher can update its
+/// message as soon as the bar exists, without a separate synchronisation mechanism.
 async fn receive_and_report(
     tx: &mut quinn::SendStream,
     rx: &mut quinn::RecvStream,
     out: &std::path::Path,
     yes: bool,
-) -> Result<()> {
-    let decide = |offer: &FileEntry| accept_offer(offer, yes);
-    match receive_file(tx, rx, out, decide).await? {
-        ReceiveResult::Rejected => println!("declined."),
+    bar: BarSlot,
+) -> std::result::Result<(), CliError> {
+    let bar_d = bar.clone();
+    let decide = |offer: &FileEntry| {
+        let accepted = accept_offer(offer, yes);
+        if accepted {
+            *bar_d.lock().unwrap() = Some(progress_bar(offer.size));
+        }
+        accepted
+    };
+    let bar_p = bar.clone();
+    let on_progress = move |n: u64| {
+        if let Some(pb) = bar_p.lock().unwrap().as_ref() {
+            pb.set_position(n);
+        }
+    };
+
+    let result = receive_file(tx, rx, out, decide, on_progress).await?;
+    if let Some(pb) = bar.lock().unwrap().as_ref() {
+        pb.finish_with_message("done");
+    }
+    match result {
+        ReceiveResult::Rejected => {
+            println!("declined.");
+            return Err(CliError::Declined);
+        }
         ReceiveResult::Completed {
             offer,
             path,
@@ -270,6 +413,9 @@ async fn receive_and_report(
             let status = if verified { "verified" } else { "MISMATCH" };
             println!("received {} ({} bytes) [{status}]", offer.name, offer.size);
             println!("saved to {}", path.display());
+            if !verified {
+                return Err(CliError::Verification);
+            }
         }
     }
     Ok(())
@@ -289,8 +435,8 @@ fn accept_offer(offer: &FileEntry, yes: bool) -> bool {
     matches!(line.trim(), "y" | "Y" | "yes")
 }
 
-fn env_var(name: &str) -> Result<String> {
-    std::env::var(name).with_context(|| format!("{name} is not set"))
+fn env_var(name: &str) -> std::result::Result<String, CliError> {
+    std::env::var(name).map_err(|_| CliError::Usage(format!("{name} is not set")))
 }
 
 fn now_unix() -> Result<u64> {
@@ -336,5 +482,15 @@ mod tests {
         let b = resolve("quic://127.0.0.1:7824").await.unwrap();
         assert_eq!(a, b);
         assert_eq!(a.port(), 7824);
+    }
+
+    #[test]
+    fn exit_codes_match_categories() {
+        assert_eq!(CliError::Usage("x".into()).code(), 2);
+        assert_eq!(CliError::Network(anyhow::anyhow!("x")).code(), 3);
+        assert_eq!(CliError::Verification.code(), 4);
+        assert_eq!(CliError::Declined.code(), 5);
+        assert_eq!(CliError::NotFound.code(), 6);
+        assert_eq!(CliError::Other(anyhow::anyhow!("x")).code(), 1);
     }
 }

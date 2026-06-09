@@ -67,6 +67,18 @@ the file is BLAKE3-verified on arrival. The transfer starts over the relay (so i
 NAT) and transparently upgrades to a direct peer-to-peer path when the NATs allow it, falling back
 to the relay otherwise. `keyp` prints the current `path: relayed` / `path: direct` as it goes.
 
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Success |
+| `1` | Unexpected error |
+| `2` | Usage error — bad arguments or missing `KEYP_*` configuration |
+| `3` | Network error — relay/discovery/peer unreachable |
+| `4` | Integrity check failed — received file did not match its hash |
+| `5` | Transfer declined by the receiver |
+| `6` | Key not found or expired |
+
 ### Usage (S1: direct, by address — dev/LAN)
 
 ```sh

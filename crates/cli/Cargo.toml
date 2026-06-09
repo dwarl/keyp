@@ -21,6 +21,7 @@ clap.workspace = true
 directories.workspace = true
 anyhow.workspace = true
 getrandom.workspace = true
+indicatif.workspace = true
 quinn.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

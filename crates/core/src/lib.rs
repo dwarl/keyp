@@ -13,6 +13,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const CHUNK: usize = 64 * 1024;
 
+/// The result of a send: whether the receiver accepted and the file was transferred, or declined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    Completed,
+    Declined,
+}
+
 /// Outcome of [`receive_file`].
 #[derive(Debug)]
 pub enum ReceiveResult {
@@ -30,7 +37,13 @@ pub enum ReceiveResult {
 /// Send `path` to the peer over the given stream pair (sender side).
 ///
 /// `send` carries bytes to the peer; `recv` carries bytes from the peer.
-pub async fn send_file<S, R>(send: &mut S, recv: &mut R, path: &Path) -> Result<()>
+/// `on_progress` is called after each chunk with the cumulative bytes sent so far.
+pub async fn send_file<S, R>(
+    send: &mut S,
+    recv: &mut R,
+    path: &Path,
+    mut on_progress: impl FnMut(u64),
+) -> Result<SendOutcome>
 where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -50,16 +63,26 @@ where
 
     match read_message(recv).await? {
         ControlMessage::Accept => {}
-        ControlMessage::Reject { .. } => return Ok(()),
+        ControlMessage::Reject { .. } => return Ok(SendOutcome::Declined),
         other => bail!("expected Accept or Reject, got {other:?}"),
     }
 
     let mut file = tokio::fs::File::open(path).await?;
-    tokio::io::copy(&mut file, send).await?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut sent = 0u64;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        send.write_all(&buf[..n]).await?;
+        sent += n as u64;
+        on_progress(sent);
+    }
     send.flush().await?;
 
     match read_message(recv).await? {
-        ControlMessage::Complete => Ok(()),
+        ControlMessage::Complete => Ok(SendOutcome::Completed),
         ControlMessage::Error { message } => bail!("receiver reported: {message}"),
         other => bail!("expected Complete, got {other:?}"),
     }
@@ -68,11 +91,13 @@ where
 /// Receive a file into `out_dir` (receiver side).
 ///
 /// `decide` is shown the offer and returns whether to accept it.
+/// `on_progress` is called after each chunk with the cumulative bytes received so far.
 pub async fn receive_file<S, R, F>(
     send: &mut S,
     recv: &mut R,
     out_dir: &Path,
     decide: F,
+    on_progress: impl FnMut(u64),
 ) -> Result<ReceiveResult>
 where
     S: AsyncWrite + Unpin,
@@ -106,7 +131,7 @@ where
     write_message(send, &ControlMessage::Accept).await?;
 
     let path = out_dir.join(safe_file_name(&entry.name));
-    let verified = receive_bytes(recv, &path, entry.size, &entry.hash).await?;
+    let verified = receive_bytes(recv, &path, entry.size, &entry.hash, on_progress).await?;
 
     let ack = if verified {
         ControlMessage::Complete
@@ -125,8 +150,14 @@ where
 }
 
 /// Stream exactly `size` bytes from `recv` into `path`, hashing as we go; returns whether the hash
-/// matched `expected`.
-async fn receive_bytes<R>(recv: &mut R, path: &Path, size: u64, expected: &[u8; 32]) -> Result<bool>
+/// matched `expected`. `on_progress` is called after each chunk with cumulative bytes received.
+async fn receive_bytes<R>(
+    recv: &mut R,
+    path: &Path,
+    size: u64,
+    expected: &[u8; 32],
+    mut on_progress: impl FnMut(u64),
+) -> Result<bool>
 where
     R: AsyncRead + Unpin,
 {
@@ -147,6 +178,7 @@ where
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).await?;
         remaining -= n as u64;
+        on_progress(size - remaining);
     }
     file.flush().await?;
 
@@ -227,9 +259,9 @@ mod tests {
         let (mut b_rd, mut b_wr) = tokio::io::split(peer_b);
 
         let sender = tokio::spawn(async move {
-            send_file(&mut a_wr, &mut a_rd, &src).await.unwrap();
+            send_file(&mut a_wr, &mut a_rd, &src, |_| {}).await.unwrap();
         });
-        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_offer| true)
+        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_offer| true, |_| {})
             .await
             .unwrap();
         sender.await.unwrap();
@@ -261,13 +293,75 @@ mod tests {
         let (mut a_rd, mut a_wr) = tokio::io::split(peer_a);
         let (mut b_rd, mut b_wr) = tokio::io::split(peer_b);
 
-        let sender = tokio::spawn(async move { send_file(&mut a_wr, &mut a_rd, &src).await });
-        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_offer| false)
+        let sender =
+            tokio::spawn(async move { send_file(&mut a_wr, &mut a_rd, &src, |_| {}).await });
+        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_offer| false, |_| {})
             .await
             .unwrap();
-        // The sender returns cleanly when the receiver declines.
-        sender.await.unwrap().unwrap();
+        // The sender returns Ok(Declined) — no error — when the receiver declines.
+        assert_eq!(sender.await.unwrap().unwrap(), SendOutcome::Declined);
 
         assert!(matches!(result, ReceiveResult::Rejected));
+    }
+
+    #[tokio::test]
+    async fn progress_is_monotonic_and_totals_the_file_size() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::duplex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("f.bin");
+        let contents: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        std::fs::write(&src, &contents).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let (mut s_send, mut r_recv) = duplex(64 * 1024);
+        let (mut r_send, mut s_recv) = duplex(64 * 1024);
+
+        let sent = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let recvd = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let sent_cb = sent.clone();
+        let recvd_cb = recvd.clone();
+
+        let send_src = src.clone();
+        let sender = tokio::spawn(async move {
+            send_file(&mut s_send, &mut s_recv, &send_src, move |n| {
+                sent_cb.lock().unwrap().push(n)
+            })
+            .await
+            .unwrap();
+        });
+        let receiver = tokio::spawn(async move {
+            let res = receive_file(
+                &mut r_send,
+                &mut r_recv,
+                &out,
+                |_e| true,
+                move |n| recvd_cb.lock().unwrap().push(n),
+            )
+            .await
+            .unwrap();
+            matches!(res, ReceiveResult::Completed { verified: true, .. })
+        });
+
+        sender.await.unwrap();
+        assert!(receiver.await.unwrap(), "transfer must complete and verify");
+
+        for series in [sent.lock().unwrap().clone(), recvd.lock().unwrap().clone()] {
+            assert!(
+                !series.is_empty(),
+                "progress must be reported at least once"
+            );
+            assert!(
+                series.windows(2).all(|w| w[0] <= w[1]),
+                "progress must be monotonic"
+            );
+            assert_eq!(
+                *series.last().unwrap(),
+                contents.len() as u64,
+                "final == file size"
+            );
+        }
     }
 }

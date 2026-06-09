@@ -24,7 +24,7 @@ async fn direct_transfer_over_quic_is_verified() {
     let sender = tokio::spawn(async move {
         let connection = server.accept().await.unwrap();
         let (mut tx, mut rx) = connection.accept_bi().await.unwrap();
-        send_file(&mut tx, &mut rx, &src).await.unwrap();
+        send_file(&mut tx, &mut rx, &src, |_| {}).await.unwrap();
         // Hold the endpoint open until the receiver has finished reading.
         tokio::time::sleep(Duration::from_millis(50)).await;
     });
@@ -37,7 +37,7 @@ async fn direct_transfer_over_quic_is_verified() {
     );
 
     let (mut tx, mut rx) = connection.open_bi().await.unwrap();
-    let result = receive_file(&mut tx, &mut rx, &out, |_| true)
+    let result = receive_file(&mut tx, &mut rx, &out, |_| true, |_| {})
         .await
         .unwrap();
     sender.await.unwrap();

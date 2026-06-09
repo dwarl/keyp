@@ -37,6 +37,8 @@ directories = "5"
 # Ed25519 signing/verification of discovery records (key imported from rcgen's PKCS#8).
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 getrandom = "0.2"
+# Terminal progress bars with speed and ETA display.
+indicatif = "0.17"
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]
