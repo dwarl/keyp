@@ -41,7 +41,7 @@ async fn file_transfers_by_key_through_relay_and_discovery() {
 
     let discovery_identity = Identity::generate().unwrap();
     let discovery_server =
-        Server::bind("127.0.0.1:0".parse().unwrap(), &discovery_identity).unwrap();
+        Server::bind_public("127.0.0.1:0".parse().unwrap(), &discovery_identity).unwrap();
     let discovery_addr = discovery_server.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = keyp_discovery_server::run(discovery_server).await;

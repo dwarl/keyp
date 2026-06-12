@@ -18,6 +18,10 @@ use keyp_wire::discovery::{decode_request, encode_response, DiscoveryResponse, D
 /// Caps a single framed request (tag + version + payload) for either protocol on this endpoint.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
+/// Hard ceiling on one request's lifetime (read + handle + respond + drain). A client that opens
+/// a stream and never finishes it (slowloris) is cut here instead of parking a task forever.
+const SERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Serve discovery and mailbox requests on an already-bound QUIC server until an accept error.
 pub async fn run(server: Server) -> Result<()> {
     let directory = Arc::new(Mutex::new(Directory::new()));
@@ -27,8 +31,10 @@ pub async fn run(server: Server) -> Result<()> {
         let directory = directory.clone();
         let mailbox = mailbox.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve(conn, directory, mailbox).await {
-                eprintln!("discovery connection error: {e}");
+            match tokio::time::timeout(SERVE_TIMEOUT, serve(conn, directory, mailbox)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("discovery connection error: {e}"),
+                Err(_) => eprintln!("discovery connection timed out"),
             }
         });
     }

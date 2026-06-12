@@ -30,6 +30,16 @@ impl Server {
         Ok(Self { endpoint })
     }
 
+    /// Bind a PUBLIC server endpoint on `addr` with hardening limits (idle timeout, stream caps).
+    /// Internet-facing services (discovery) use this; [`Server::bind`] keeps quinn defaults.
+    pub fn bind_public(addr: SocketAddr, identity: &Identity) -> Result<Self> {
+        let (cert_der, key_der) = identity.quic_certificate()?;
+        let mut config = server_config(cert_der, key_der)?;
+        config.transport_config(public_server_transport_config());
+        let endpoint = quinn::Endpoint::server(config, addr)?;
+        Ok(Self { endpoint })
+    }
+
     /// Bind a server endpoint on an externally-provided socket (e.g. magicsock).
     pub fn bind_on(socket: Arc<dyn quinn::AsyncUdpSocket>, identity: &Identity) -> Result<Self> {
         let (cert_der, key_der) = identity.quic_certificate()?;
@@ -50,13 +60,24 @@ impl Server {
         Ok(self.endpoint.local_addr()?)
     }
 
-    /// Wait for the next incoming connection.
+    /// Wait for the next successfully established incoming connection.
+    ///
+    /// Per-connection failures (TLS/ALPN mismatch, a client abandoning its handshake) are NOT
+    /// fatal: one hostile or broken peer must not stop a listening endpoint from serving the
+    /// next one. Only "endpoint closed" errors out.
     pub async fn accept(&self) -> Result<Connection> {
-        let incoming = self.endpoint.accept().await.context("endpoint closed")?;
-        Ok(Connection {
-            inner: incoming.await?,
-            _endpoint: None,
-        })
+        loop {
+            let incoming = self.endpoint.accept().await.context("endpoint closed")?;
+            match incoming.await {
+                Ok(connection) => {
+                    return Ok(Connection {
+                        inner: connection,
+                        _endpoint: None,
+                    })
+                }
+                Err(e) => eprintln!("incoming connection failed: {e}"),
+            }
+        }
     }
 }
 
@@ -164,6 +185,19 @@ fn relay_transport_config() -> Arc<quinn::TransportConfig> {
     mtud.upper_bound(SAFE_OUTER_MTU - RELAY_HEADER);
     let mut config = quinn::TransportConfig::default();
     config.initial_mtu(1200).mtu_discovery_config(Some(mtud));
+    Arc::new(config)
+}
+
+/// Transport config for PUBLIC server endpoints (discovery): bound how long an idle or half-open
+/// connection may live and how many concurrent streams one client may open. Dev/LAN and test
+/// endpoints ([`Server::bind`]) keep quinn defaults.
+fn public_server_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut config = quinn::TransportConfig::default();
+    config.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(std::time::Duration::from_secs(30)).expect("30s fits"),
+    ));
+    config.max_concurrent_bidi_streams(quinn::VarInt::from_u32(16));
+    config.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
     Arc::new(config)
 }
 
@@ -409,6 +443,52 @@ mod tests {
         send.finish().unwrap();
         let echoed = recv.read_to_end(1024).await.unwrap();
         assert_eq!(echoed, b"ping");
+
+        server_task.await.unwrap();
+    }
+
+    /// A client config negotiating a wrong ALPN — its handshake must fail server-side.
+    fn client_config_with_bogus_alpn() -> quinn::ClientConfig {
+        let mut crypto = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert {
+                provider: provider(),
+            }))
+            .with_no_client_auth();
+        crypto.alpn_protocols = vec![b"bogus/1".to_vec()];
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn accept_survives_a_failed_handshake() {
+        let identity = Identity::generate().unwrap();
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // ONE accept call must outlive the hostile attempt and return the good connection.
+            let conn = server.accept().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let data = recv.read_to_end(1024).await.unwrap();
+            send.write_all(&data).await.unwrap();
+            send.finish().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        // Hostile: wrong ALPN → the handshake fails; the server must keep listening.
+        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(client_config_with_bogus_alpn());
+        let hostile = endpoint.connect(addr, "keyp").unwrap().await;
+        assert!(hostile.is_err(), "bogus ALPN must fail the handshake");
+
+        // The same accept() call now serves a legitimate client.
+        let conn = connect(addr).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"ping").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(1024).await.unwrap(), b"ping");
 
         server_task.await.unwrap();
     }

@@ -54,6 +54,10 @@ pub const SYNTHETIC_PEER_ADDR: SocketAddr =
 /// How often the session slot is re-registered with the relay.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// End the reader task only after this many recv failures in a row — a transient socket error
+/// must not permanently kill the connection's receive path (quinn would see `BrokenPipe`).
+const MAX_CONSECUTIVE_RECV_ERRORS: usize = 100;
+
 /// A `quinn::AsyncUdpSocket` that routes QUIC traffic through a relay and runs ICE underneath.
 #[derive(Debug)]
 pub struct MagicSocket {
@@ -136,10 +140,23 @@ impl MagicSocket {
         let reader_inbound_tx = inbound_tx.clone();
         let reader = tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
+            let mut consecutive_errors = 0usize;
             loop {
                 let res =
                     std::future::poll_fn(|cx| reader_socket.poll_recv_from(cx, &mut buf)).await;
-                let Ok((len, src)) = res else { break };
+                let (len, src) = match res {
+                    Ok(ok) => {
+                        consecutive_errors = 0;
+                        ok
+                    }
+                    Err(_) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let data = &buf[..len];
 
                 if src == relay_addr {
@@ -228,22 +245,23 @@ impl AsyncUdpSocket for MagicSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let target = *self
-            .active_direct
-            .lock()
-            .expect("active_direct mutex poisoned");
+        // quinn calls this from its driver: never panic here. A poisoned lock is recovered — the
+        // guarded Option<SocketAddr> is valid regardless of what a panicked holder was doing.
+        let target = *self.active_direct.lock().unwrap_or_else(|e| e.into_inner());
         match target {
             Some(addr) => {
                 let frame = crate::direct::encode_data(transmit.contents);
                 self.socket.try_send_to(&frame, addr).map(|_| ())
             }
             None => {
+                // Datagrams in flight when the path flips direct<->relay are lost by design:
+                // QUIC treats that as ordinary packet loss and retransmits.
                 let frame = RelayFrame::Data {
                     session_id: self.session_id,
                     payload: transmit.contents.to_vec(),
                 }
                 .encode()
-                .expect("relay Data frame always encodes");
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 self.socket.try_send_to(&frame, self.relay_addr).map(|_| ())
             }
         }
@@ -255,7 +273,8 @@ impl AsyncUdpSocket for MagicSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut rx = self.quic_rx.lock().expect("quic_rx mutex poisoned");
+        // Driver path — recover a poisoned lock rather than panic (see try_send).
+        let mut rx = self.quic_rx.lock().unwrap_or_else(|e| e.into_inner());
         match rx.poll_recv(cx) {
             Poll::Ready(Some(payload)) => Poll::Ready(Ok(deliver_to_quinn(&payload, bufs, meta))),
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(

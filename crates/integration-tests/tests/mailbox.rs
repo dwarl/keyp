@@ -4,6 +4,7 @@
 //! rejected. (Full by-code PAKE transfer is Phase 5.)
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use keyp_identity::Identity;
 use keyp_transport::{connect, Server};
@@ -28,7 +29,7 @@ async fn mailbox_request(addr: SocketAddr, request: MailboxRequest) -> MailboxRe
 
 fn start_server() -> SocketAddr {
     let identity = Identity::generate().unwrap();
-    let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+    let server = Server::bind_public("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
     let addr = server.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = keyp_discovery_server::run(server).await;
@@ -150,5 +151,26 @@ async fn unknown_protocol_tag_is_rejected() {
                 "server should not return a valid response for an unknown tag"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn half_open_request_is_cut_by_the_serve_timeout() {
+    let addr = start_server();
+
+    let conn = connect(addr).await.unwrap();
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    // One byte, never finished: a slowloris client.
+    tx.write_all(&[keyp_wire::TAG_MAILBOX]).await.unwrap();
+
+    // The server must cut the request at SERVE_TIMEOUT (5 s) instead of parking forever.
+    let read = tokio::time::timeout(Duration::from_secs(8), rx.read_to_end(64 * 1024)).await;
+    match read {
+        Ok(Ok(bytes)) => assert!(
+            bytes.is_empty(),
+            "no valid response may arrive for a half-open request"
+        ),
+        Ok(Err(_)) => {} // stream/connection reset by the server — also fine
+        Err(_) => panic!("server did not cut a half-open request within the serve timeout"),
     }
 }

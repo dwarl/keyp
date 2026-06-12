@@ -18,7 +18,7 @@ use tokio::net::UdpSocket;
 
 fn start_server() -> SocketAddr {
     let identity = Identity::generate().unwrap();
-    let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+    let server = Server::bind_public("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
     let addr = server.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = keyp_discovery_server::run(server).await;
