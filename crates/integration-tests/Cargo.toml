@@ -17,6 +17,8 @@ keyp-wire = { path = "../wire" }
 keyp-magicsock = { path = "../magicsock" }
 keyp-relay-server = { path = "../relay-server" }
 keyp-discovery-server = { path = "../discovery-server" }
+keyp = { path = "../cli" }
+keyp-pake = { path = "../pake" }
 tokio = { workspace = true }
 tempfile.workspace = true
 

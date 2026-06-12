@@ -1,43 +1,88 @@
 //! keyp discovery server library: the directory core plus the QUIC serve loop.
 
 mod directory;
+mod mailbox;
 
 pub use directory::{Directory, FRESHNESS_SECS, MAX_PER_IDENTITY, MAX_RECORDS, MAX_TTL_SECS};
+pub use mailbox::{
+    Mailbox, CELL_TTL_SECS, MAX_CELLS, MAX_CELLS_PER_IP, MAX_CELL_BYTES, MAX_MSGS_PER_SLOT,
+};
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use keyp_transport::{Connection, Server};
-use keyp_wire::discovery::{decode_request, encode_response};
+use keyp_wire::discovery::{decode_request, encode_response, DiscoveryResponse, DISCOVERY_VERSION};
 
+/// Caps a single framed request (tag + version + payload) for either protocol on this endpoint.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
-/// Serve discovery requests on an already-bound QUIC server until an accept error occurs.
+/// Serve discovery and mailbox requests on an already-bound QUIC server until an accept error.
 pub async fn run(server: Server) -> Result<()> {
     let directory = Arc::new(Mutex::new(Directory::new()));
+    let mailbox = Arc::new(Mutex::new(Mailbox::new()));
     loop {
         let conn = server.accept().await.context("accept failed")?;
         let directory = directory.clone();
+        let mailbox = mailbox.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve(conn, directory).await {
+            if let Err(e) = serve(conn, directory, mailbox).await {
                 eprintln!("discovery connection error: {e}");
             }
         });
     }
 }
 
-async fn serve(conn: Connection, directory: Arc<Mutex<Directory>>) -> Result<()> {
+async fn serve(
+    conn: Connection,
+    directory: Arc<Mutex<Directory>>,
+    mailbox: Arc<Mutex<Mailbox>>,
+) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await?;
+    let remote_ip = conn.remote_address().ip();
     let bytes = recv.read_to_end(MAX_REQUEST_BYTES).await?;
-    let request = decode_request(&bytes)?;
+    let (tag, version, payload) = keyp_wire::split_frame(&bytes)?;
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let response = {
-        let mut dir = directory.lock().expect("directory mutex poisoned");
-        dir.evict_expired(now_unix);
-        dir.handle(request, now_unix)
+    let response_bytes = match tag {
+        keyp_wire::TAG_DISCOVERY => {
+            if version != DISCOVERY_VERSION {
+                encode_response(&DiscoveryResponse::Error {
+                    message: format!(
+                        "unsupported discovery version {version} (server speaks {DISCOVERY_VERSION})"
+                    ),
+                })?
+            } else {
+                let request = decode_request(payload)?;
+                let response = {
+                    let mut dir = directory.lock().expect("directory mutex poisoned");
+                    dir.evict_expired(now_unix);
+                    dir.handle(request, now_unix)
+                };
+                encode_response(&response)?
+            }
+        }
+        keyp_wire::TAG_MAILBOX => {
+            if version != keyp_wire::mailbox::MAILBOX_VERSION {
+                keyp_wire::mailbox::encode_response(&keyp_wire::mailbox::MailboxResponse::Error {
+                    message: format!(
+                        "unsupported mailbox version {version} (server speaks {})",
+                        keyp_wire::mailbox::MAILBOX_VERSION
+                    ),
+                })?
+            } else {
+                let request = keyp_wire::mailbox::decode_request(payload)?;
+                let response = {
+                    let mut mbx = mailbox.lock().expect("mailbox mutex poisoned");
+                    mbx.evict_expired(now_unix);
+                    mbx.handle(request, now_unix, remote_ip)
+                };
+                keyp_wire::mailbox::encode_response(&response)?
+            }
+        }
+        other => anyhow::bail!("unknown protocol tag {other}"),
     };
-    send.write_all(&encode_response(&response)?).await?;
+    send.write_all(&response_bytes).await?;
     send.finish()?;
     // Wait until the peer has consumed the response (and closed) before dropping the connection,
     // so the finished stream is delivered rather than aborted by an immediate CONNECTION_CLOSE.

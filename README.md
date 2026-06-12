@@ -23,7 +23,9 @@ Under active development, built in stages:
   server-reflexive candidates, and a transparent relay→direct path upgrade (relay stays as the
   fallback for symmetric NATs). Proven in-repo against a faithful in-memory NAT simulator
   (full-cone → direct; symmetric → relayed); the real two-NAT acceptance run remains a manual step.
-- **S4 — productization** · **S5 — short codes + PAKE**
+- **S4 — productization** *(in progress)* · **S5 — short codes + PAKE** ✅ *(code complete)* —
+  speakable single-use codes (`7-guitar-revenge`) secured by SPAKE2; the mailbox rendezvous lives
+  in the discovery server.
 
 ## Workspace layout
 
@@ -36,7 +38,7 @@ Under active development, built in stages:
 | `crates/core` | Session state machine; file protocol; chunking; BLAKE3 verified streaming |
 | `crates/discovery-server` | Binary: key/session → address/relay directory (signed records) |
 | `crates/relay-server` | Binary: encrypted-packet forwarder + rendezvous + reflexive-address report |
-| `crates/cli` | The `keyp` binary: `send` / `recv` / `keygen` / `trust` / `doctor` |
+| `crates/cli` | The `keyp` binary: `send` / `recv` / `keygen` (`trust` / `doctor` planned for S4) |
 | `crates/integration-tests` | End-to-end and negative-path tests |
 
 ## Build
@@ -78,6 +80,22 @@ to the relay otherwise. `keyp` prints the current `path: relayed` / `path: direc
 | `4` | Integrity check failed — received file did not match its hash |
 | `5` | Transfer declined by the receiver |
 | `6` | Key not found or expired |
+
+### Usage (S5: connecting by short code)
+
+The sender can hand out a short speakable code instead of a `kp_…` key. The code is single-use,
+expires in ~2 minutes, and is secured by a PAKE (SPAKE2): an attacker who does not know the code
+gets effectively one online guess, and the session secrets are revealed only to the peer that
+proves knowledge of the code.
+
+```sh
+# sender — same KEYP_* environment as by-key mode
+keyp send ./video.mp4 --code
+# prints e.g.:  code: 7-guitar-revenge
+
+# receiver — the positional argument auto-detects a short code vs a kp_ key
+keyp recv 7-guitar-revenge --out ./downloads
+```
 
 ### Usage (S1: direct, by address — dev/LAN)
 

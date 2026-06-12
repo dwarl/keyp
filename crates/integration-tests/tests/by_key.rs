@@ -10,7 +10,7 @@ use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
 use keyp_transport::{connect, connect_on, Server};
 use keyp_wire::discovery::{
     decode_response, encode_request, record_signing_bytes, DiscoveryRequest, DiscoveryResponse,
-    Record, SignedRecord,
+    Record, SignedRecord, DISCOVERY_VERSION,
 };
 use keyp_wire::relay::Role;
 use keyp_wire::FileEntry;
@@ -19,9 +19,13 @@ use tokio::net::UdpSocket;
 async fn discovery_request(addr: SocketAddr, request: DiscoveryRequest) -> DiscoveryResponse {
     let conn = connect(addr).await.unwrap();
     let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-    tx.write_all(&encode_request(&request).unwrap())
-        .await
-        .unwrap();
+    tx.write_all(&keyp_wire::frame(
+        keyp_wire::TAG_DISCOVERY,
+        DISCOVERY_VERSION,
+        &encode_request(&request).unwrap(),
+    ))
+    .await
+    .unwrap();
     tx.finish().unwrap();
     let bytes = rx.read_to_end(64 * 1024).await.unwrap();
     decode_response(&bytes).unwrap()

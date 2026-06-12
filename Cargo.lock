@@ -330,6 +330,7 @@ dependencies = [
  "curve25519-dalek-derive",
  "digest",
  "fiat-crypto",
+ "rand_core 0.6.4",
  "rustc_version",
  "subtle",
  "zeroize",
@@ -393,6 +394,7 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer",
  "crypto-common",
+ "subtle",
 ]
 
 [[package]]
@@ -628,6 +630,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hkdf"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+dependencies = [
+ "hmac",
+]
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "id-arena"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -687,6 +707,7 @@ name = "keyp"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "directories",
  "getrandom 0.2.17",
@@ -694,6 +715,7 @@ dependencies = [
  "keyp-core",
  "keyp-identity",
  "keyp-magicsock",
+ "keyp-pake",
  "keyp-transport",
  "keyp-wire",
  "quinn",
@@ -716,6 +738,7 @@ name = "keyp-discovery-server"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "getrandom 0.2.17",
  "keyp-identity",
  "keyp-transport",
  "keyp-wire",
@@ -737,10 +760,12 @@ dependencies = [
 name = "keyp-integration-tests"
 version = "0.0.0"
 dependencies = [
+ "keyp",
  "keyp-core",
  "keyp-discovery-server",
  "keyp-identity",
  "keyp-magicsock",
+ "keyp-pake",
  "keyp-relay-server",
  "keyp-transport",
  "keyp-wire",
@@ -758,6 +783,17 @@ dependencies = [
  "keyp-wire",
  "quinn",
  "tokio",
+]
+
+[[package]]
+name = "keyp-pake"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "getrandom 0.2.17",
+ "ring",
+ "spake2",
 ]
 
 [[package]]
@@ -1078,7 +1114,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1360,6 +1396,18 @@ checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spake2"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5482afe85a0b6ce956c945401598dbc527593c77ba51d0a87a586938b1b893a"
+dependencies = [
+ "curve25519-dalek",
+ "hkdf",
+ "rand_core 0.6.4",
+ "sha2",
 ]
 
 [[package]]

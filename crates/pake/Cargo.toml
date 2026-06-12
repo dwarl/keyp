@@ -1,0 +1,17 @@
+[package]
+name = "keyp-pake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+spake2.workspace = true
+ring.workspace = true
+blake3.workspace = true
+getrandom.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod discovery;
 pub mod ice;
+pub mod mailbox;
 pub mod relay;
 pub mod ticket;
 
@@ -79,6 +80,44 @@ pub fn is_compatible(peer_version: u16) -> bool {
     peer_version == PROTOCOL_VERSION
 }
 
+// Protocol tags multiplexed on the discovery server's QUIC endpoint (S5). Every request to that
+// endpoint is framed as `[tag, version, payload…]` so the server can route it to the directory or
+// the rendezvous mailbox AND reject incompatible protocol revisions explicitly (postcard is not
+// self-describing, so an unversioned schema change would misparse rather than fail cleanly).
+// Responses are sent unframed: the client already knows which protocol and version it spoke.
+// Version-mismatch errors are encoded with the server's current response schema; keep the
+// `Error` variants' enum positions stable across versions so those replies stay decodable.
+
+/// Tag for directory requests (publish / resolve / unpublish).
+pub const TAG_DISCOVERY: u8 = 0;
+/// Tag for PAKE rendezvous mailbox requests (claim / open / add / fetch).
+pub const TAG_MAILBOX: u8 = 1;
+
+/// Frame an encoded request `payload` with its protocol `tag` and `version` for the discovery
+/// endpoint. Pass the protocol's version constant (`discovery::DISCOVERY_VERSION` /
+/// `mailbox::MAILBOX_VERSION`).
+#[must_use]
+pub fn frame(tag: u8, version: u8, payload: &[u8]) -> Vec<u8> {
+    debug_assert!(
+        tag == TAG_DISCOVERY || tag == TAG_MAILBOX,
+        "unknown protocol tag {tag}"
+    );
+    let mut out = Vec::with_capacity(payload.len() + 2);
+    out.push(tag);
+    out.push(version);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Split a framed request into `(tag, version, payload)`. Errors on input shorter than the
+/// two-byte header.
+pub fn split_frame(bytes: &[u8]) -> Result<(u8, u8, &[u8])> {
+    match bytes {
+        [tag, version, payload @ ..] => Ok((*tag, *version, payload)),
+        _ => Err(anyhow::anyhow!("framed request shorter than tag + version")),
+    }
+}
+
 /// Serialize a control message to bytes.
 pub fn encode(message: &ControlMessage) -> Result<Vec<u8>> {
     Ok(postcard::to_allocvec(message)?)
@@ -142,5 +181,30 @@ mod tests {
         assert_eq!(std::net::SocketAddr::from(w), sa);
         let bytes = postcard::to_allocvec(&w).unwrap();
         assert_eq!(postcard::from_bytes::<WireAddr>(&bytes).unwrap(), w);
+    }
+
+    #[test]
+    fn frame_then_split_frame_round_trips() {
+        let framed = frame(TAG_MAILBOX, 9, &[1, 2, 3]);
+        assert_eq!(framed, vec![TAG_MAILBOX, 9, 1, 2, 3]);
+        let (tag, version, payload) = split_frame(&framed).unwrap();
+        assert_eq!(tag, TAG_MAILBOX);
+        assert_eq!(version, 9);
+        assert_eq!(payload, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn split_frame_allows_empty_payload() {
+        let framed = frame(TAG_DISCOVERY, 2, &[]);
+        let (tag, version, payload) = split_frame(&framed).unwrap();
+        assert_eq!(tag, TAG_DISCOVERY);
+        assert_eq!(version, 2);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn split_frame_rejects_input_shorter_than_the_header() {
+        assert!(split_frame(&[]).is_err());
+        assert!(split_frame(&[TAG_DISCOVERY]).is_err());
     }
 }

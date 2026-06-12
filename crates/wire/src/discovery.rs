@@ -7,10 +7,11 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
 
-/// Discovery protocol version. Bump on any incompatible change below.
-pub const DISCOVERY_VERSION: u16 = 1;
+/// Discovery protocol version, carried in the endpoint frame. Bump on any incompatible change.
+/// v2: signing-context prefixes added to the signed byte strings.
+pub const DISCOVERY_VERSION: u8 = 2;
 
-/// The directory entry a sender publishes. Signed as `postcard(Record)` by the sender's key.
+/// The directory entry a sender publishes. Signed via [`record_signing_bytes`] by the sender's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub id_fingerprint: [u8; 32],
@@ -75,14 +76,25 @@ pub fn decode_response(bytes: &[u8]) -> Result<DiscoveryResponse> {
     Ok(postcard::from_bytes(bytes)?)
 }
 
+/// Domain-separation prefix for [`record_signing_bytes`]. Distinct contexts per signed message
+/// type prevent a signature for one message ever verifying as another (cross-protocol confusion).
+pub const RECORD_SIGNING_CONTEXT: &[u8] = b"keyp discovery record v2";
+/// Domain-separation prefix for [`unpublish_signing_bytes`].
+pub const UNPUBLISH_SIGNING_CONTEXT: &[u8] = b"keyp discovery unpublish v2";
+
 /// Canonical bytes a sender signs to authenticate a `Record` (and the server verifies).
+/// Relies on postcard encoding being deterministic for `Record`; reordering its fields changes
+/// the signed bytes (and is a version bump anyway).
 pub fn record_signing_bytes(record: &Record) -> Vec<u8> {
-    postcard::to_allocvec(record).expect("Record always encodes")
+    let mut bytes = RECORD_SIGNING_CONTEXT.to_vec();
+    bytes.extend_from_slice(&postcard::to_allocvec(record).expect("Record always encodes"));
+    bytes
 }
 
 /// Canonical bytes signed to authorize an `Unpublish` for a given key.
 pub fn unpublish_signing_bytes(id_fingerprint: &[u8; 32], session_id: &[u8; 16]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(48);
+    let mut bytes = Vec::with_capacity(UNPUBLISH_SIGNING_CONTEXT.len() + 48);
+    bytes.extend_from_slice(UNPUBLISH_SIGNING_CONTEXT);
     bytes.extend_from_slice(id_fingerprint);
     bytes.extend_from_slice(session_id);
     bytes
@@ -162,6 +174,24 @@ mod tests {
     fn signing_bytes_helpers_are_well_formed() {
         let r = signed_record().record;
         assert_eq!(record_signing_bytes(&r), record_signing_bytes(&r)); // deterministic
-        assert_eq!(unpublish_signing_bytes(&[1u8; 32], &[2u8; 16]).len(), 48);
+        assert_eq!(
+            unpublish_signing_bytes(&[1u8; 32], &[2u8; 16]).len(),
+            UNPUBLISH_SIGNING_CONTEXT.len() + 48
+        );
+    }
+
+    #[test]
+    fn signing_bytes_are_domain_separated() {
+        let r = signed_record().record;
+        let record_bytes = record_signing_bytes(&r);
+        let unpublish_bytes = unpublish_signing_bytes(&[1u8; 32], &[2u8; 16]);
+        assert!(record_bytes.starts_with(RECORD_SIGNING_CONTEXT));
+        assert!(unpublish_bytes.starts_with(UNPUBLISH_SIGNING_CONTEXT));
+        assert_ne!(RECORD_SIGNING_CONTEXT, UNPUBLISH_SIGNING_CONTEXT);
+        // Prefix-freeness: neither context may be a prefix of the other, or separation degrades.
+        assert!(
+            !RECORD_SIGNING_CONTEXT.starts_with(UNPUBLISH_SIGNING_CONTEXT)
+                && !UNPUBLISH_SIGNING_CONTEXT.starts_with(RECORD_SIGNING_CONTEXT)
+        );
     }
 }

@@ -39,6 +39,10 @@ ed25519-dalek = { version = "2", features = ["pkcs8"] }
 getrandom = "0.2"
 # Terminal progress bars with speed and ETA display.
 indicatif = "0.17"
+# PAKE (SPAKE2) for short human-shareable codes; the crypto primitive is vetted, the wrapper is ours.
+spake2 = "0.4"
+# AEAD (ChaCha20-Poly1305) for sealing PAKE-protected connection info; same `ring` backend as rustls.
+ring = "0.17"
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

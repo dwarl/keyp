@@ -13,14 +13,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use keyp_cli::mailbox;
 use keyp_core::{receive_file, send_file, ReceiveResult, SendOutcome};
 use keyp_identity::Identity;
 use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
 use keyp_transport::{connect, connect_on, Server};
 use keyp_wire::discovery::{
     decode_response, encode_request, record_signing_bytes, unpublish_signing_bytes,
-    DiscoveryRequest, DiscoveryResponse, Record, SignedRecord,
+    DiscoveryRequest, DiscoveryResponse, Record, SignedRecord, DISCOVERY_VERSION,
 };
+use keyp_wire::mailbox::ConnectInfo;
 use keyp_wire::relay::Role;
 use keyp_wire::ticket::{Ticket, TICKET_VERSION};
 use keyp_wire::FileEntry;
@@ -46,10 +48,13 @@ enum Command {
         /// Dev/LAN mode: listen on this address directly instead of using the relay.
         #[arg(long)]
         listen: Option<SocketAddr>,
+        /// Hand out a short speakable code instead of a kp_ key (PAKE-secured).
+        #[arg(long, conflicts_with = "listen")]
+        code: bool,
     },
     /// Receive a file. By key (`kp_…`) by default, or directly with `--connect`.
     Recv {
-        /// The `kp_…` key from the sender.
+        /// The kp_… key or the short code from the sender.
         ticket: Option<String>,
         /// Dev/LAN mode: connect to this sender address directly.
         #[arg(long)]
@@ -108,9 +113,10 @@ impl From<anyhow::Error> for CliError {
 async fn main() {
     let result = match Cli::parse().command {
         Command::Keygen => keygen().map_err(CliError::from),
-        Command::Send { path, listen } => match listen {
-            Some(addr) => send_direct(path, addr).await,
-            None => send_by_key(path).await,
+        Command::Send { path, listen, code } => match (listen, code) {
+            (Some(addr), _) => send_direct(path, addr).await,
+            (None, true) => send_by_code(path).await,
+            (None, false) => send_by_key(path).await,
         },
         Command::Recv {
             ticket,
@@ -119,7 +125,13 @@ async fn main() {
             yes,
         } => match (connect, ticket) {
             (Some(addr), _) => recv_direct(addr, out, yes).await,
-            (None, Some(key)) => recv_by_key(key, out, yes).await,
+            (None, Some(input)) => {
+                if input.starts_with("kp_") {
+                    recv_by_key(input, out, yes).await
+                } else {
+                    recv_by_code(input, out, yes).await
+                }
+            }
             (None, None) => Err(CliError::Usage(
                 "provide a kp_ key, or use --connect <addr> for direct mode".to_string(),
             )),
@@ -228,25 +240,7 @@ async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
     println!("key: {ticket}");
     println!("waiting for the receiver — keep this running until the transfer completes...");
 
-    let connection = server.accept().await.map_err(CliError::Network)?;
-
-    let total = std::fs::metadata(&path)
-        .map_err(|e| CliError::Other(e.into()))?
-        .len();
-    let bar: BarSlot = Arc::new(StdMutex::new(Some(progress_bar(total))));
-    // ProgressBar is Arc-backed; this clone is a second handle to the same bar (one for the watcher slot, one for the send closure).
-    let pb = bar.lock().unwrap().clone().unwrap();
-    let watcher = spawn_path_watcher(magic.clone(), bar.clone());
-    let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
-    let outcome = send_file(&mut tx, &mut rx, &path, |n| pb.set_position(n)).await;
-    watcher.abort();
-    match outcome? {
-        SendOutcome::Completed => pb.finish_with_message("done"),
-        SendOutcome::Declined => {
-            pb.finish_and_clear();
-            return Err(CliError::Declined);
-        }
-    }
+    serve_one_transfer(&server, magic.clone(), &path).await?;
 
     // Single-use: best-effort unpublish so the key cannot be resolved again.
     let sig = identity.sign(&unpublish_signing_bytes(
@@ -263,6 +257,75 @@ async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
     )
     .await;
     Ok(())
+}
+
+/// Accept one connection on `server` and send `path` over it with a progress bar + path watcher.
+async fn serve_one_transfer(
+    server: &Server,
+    magic: Arc<MagicSocket>,
+    path: &std::path::Path,
+) -> std::result::Result<(), CliError> {
+    let connection = server.accept().await.map_err(CliError::Network)?;
+
+    let total = std::fs::metadata(path)
+        .map_err(|e| CliError::Other(e.into()))?
+        .len();
+    let bar: BarSlot = Arc::new(StdMutex::new(Some(progress_bar(total))));
+    // ProgressBar is Arc-backed; this clone is a second handle to the same bar (one for the
+    // watcher slot, one for the send closure).
+    let pb = bar.lock().unwrap().clone().unwrap();
+    let watcher = spawn_path_watcher(magic, bar.clone());
+    let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
+    let outcome = send_file(&mut tx, &mut rx, path, |n| pb.set_position(n)).await;
+    watcher.abort();
+    match outcome? {
+        SendOutcome::Completed => pb.finish_with_message("done"),
+        SendOutcome::Declined => {
+            pb.finish_and_clear();
+            return Err(CliError::Declined);
+        }
+    }
+    Ok(())
+}
+
+/// Send by short code (S5): claim a mailbox slot, hand out the speakable code, run the PAKE
+/// handshake to deliver the sealed connection info, then serve the transfer like by-key mode.
+/// Nothing is published to discovery — the receiver gets everything via the mailbox.
+async fn send_by_code(path: PathBuf) -> std::result::Result<(), CliError> {
+    let identity = load_or_generate()?;
+    let relay_url = env_var("KEYP_RELAY_URL")?;
+    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?)
+        .await
+        .map_err(CliError::Network)?;
+    let relay_addr = resolve(&relay_url).await.map_err(CliError::Network)?;
+
+    let mut session_id = [0u8; 16];
+    getrandom::getrandom(&mut session_id)
+        .map_err(|e| anyhow::anyhow!("generating a session id: {e}"))?;
+
+    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
+        .await
+        .map_err(CliError::Network)?;
+    let server = Server::bind_on(magic.clone(), &identity)?;
+
+    let handshake = mailbox::sender_claim(discovery_addr)
+        .await
+        .map_err(CliError::Network)?;
+    println!("code: {}", handshake.code);
+    println!("on the other machine: keyp recv {}", handshake.code);
+    println!("waiting for the receiver — the code expires in ~2 minutes...");
+
+    // PAKE + key confirmation + sealed connection info. The session_id is revealed only to the
+    // peer that proved knowledge of the code (closes B1).
+    let info = ConnectInfo {
+        id_fingerprint: identity.id_fingerprint(),
+        session_id,
+        relay_addr: relay_url,
+    };
+    handshake.finish(&info).await.map_err(CliError::Other)?;
+    println!("receiver authenticated; transferring...");
+
+    serve_one_transfer(&server, magic, &path).await
 }
 
 async fn recv_by_key(
@@ -296,13 +359,63 @@ async fn recv_by_key(
         }
     };
 
-    let relay_addr = resolve(&signed.record.relay_addr)
+    relay_receive(
+        &signed.record.relay_addr,
+        ticket.session_id,
+        ticket.id_fingerprint,
+        out,
+        yes,
+    )
+    .await
+}
+
+/// Receive by short code (S5): run the PAKE handshake against the mailbox to authenticate the
+/// sender and decrypt the connection info, then reuse the relay connect + receive path.
+async fn recv_by_code(
+    code_str: String,
+    out: PathBuf,
+    yes: bool,
+) -> std::result::Result<(), CliError> {
+    let code = keyp_pake::Code::parse(&code_str).map_err(|_| {
+        CliError::Usage("not a kp_ key or a short code (<number>-word-word)".to_string())
+    })?;
+    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?)
         .await
         .map_err(CliError::Network)?;
-    let magic = MagicSocket::connect_via_relay(relay_addr, ticket.session_id, Role::B)
+
+    let info = match mailbox::receiver_handshake(discovery_addr, &code).await {
+        Ok(info) => info,
+        Err(e) if e.downcast_ref::<mailbox::CodeNotFound>().is_some() => {
+            return Err(CliError::NotFound)
+        }
+        Err(e) => return Err(CliError::Other(e)),
+    };
+    println!("code accepted; sender authenticated");
+
+    relay_receive(
+        &info.relay_addr,
+        info.session_id,
+        info.id_fingerprint,
+        out,
+        yes,
+    )
+    .await
+}
+
+/// Connect to the sender via the relay (with the S3 direct upgrade) pinning `id_fingerprint`,
+/// then receive one file into `out`.
+async fn relay_receive(
+    relay_addr_url: &str,
+    session_id: [u8; 16],
+    id_fingerprint: [u8; 32],
+    out: PathBuf,
+    yes: bool,
+) -> std::result::Result<(), CliError> {
+    let relay_addr = resolve(relay_addr_url).await.map_err(CliError::Network)?;
+    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::B)
         .await
         .map_err(CliError::Network)?;
-    let connection = connect_on(magic.clone(), SYNTHETIC_PEER_ADDR, ticket.id_fingerprint)
+    let connection = connect_on(magic.clone(), SYNTHETIC_PEER_ADDR, id_fingerprint)
         .await
         .context("connecting to the sender (identity mismatch or sender offline)")
         .map_err(CliError::Network)?;
@@ -323,7 +436,12 @@ async fn discovery_request(
 ) -> Result<DiscoveryResponse> {
     let connection = connect(addr).await.context("connecting to discovery")?;
     let (mut tx, mut rx) = connection.open_bi().await?;
-    tx.write_all(&encode_request(&request)?).await?;
+    tx.write_all(&keyp_wire::frame(
+        keyp_wire::TAG_DISCOVERY,
+        DISCOVERY_VERSION,
+        &encode_request(&request)?,
+    ))
+    .await?;
     tx.finish()?;
     let bytes = rx.read_to_end(DISCOVERY_LIMIT).await?;
     decode_response(&bytes)

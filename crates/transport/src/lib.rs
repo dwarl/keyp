@@ -125,6 +125,11 @@ impl Connection {
         let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
         fingerprint_from_certificate(certs.first()?)
     }
+
+    /// Remote (peer) address of this connection.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.inner.remote_address()
+    }
 }
 
 /// Raw identity fingerprint of a certificate: BLAKE3 of its SubjectPublicKeyInfo.

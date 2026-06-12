@@ -11,12 +11,18 @@ description = "Secure 1:1 peer-to-peer file transfer by key, without entering an
 name = "keyp"
 path = "src/main.rs"
 
+[lib]
+name = "keyp_cli"
+path = "src/lib.rs"
+
 [dependencies]
 keyp-identity = { path = "../identity" }
 keyp-transport = { path = "../transport" }
 keyp-core = { path = "../core" }
 keyp-wire = { path = "../wire" }
 keyp-magicsock = { path = "../magicsock" }
+keyp-pake = { path = "../pake" }
+blake3.workspace = true
 clap.workspace = true
 directories.workspace = true
 anyhow.workspace = true

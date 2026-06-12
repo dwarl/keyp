@@ -31,13 +31,22 @@ impl Ticket {
         Ok(format!("{TICKET_PREFIX}{body}"))
     }
 
-    /// Parse a `kp_…` string. Errors on a missing prefix, bad base32, or malformed contents.
+    /// Parse a `kp_…` string. Errors on a missing prefix, bad base32, malformed contents, or a
+    /// ticket from an incompatible keyp version (postcard is not self-describing, so decoding a
+    /// future layout against this one would misparse silently rather than fail).
     pub fn decode(s: &str) -> Result<Ticket> {
         let body = s
             .strip_prefix(TICKET_PREFIX)
             .ok_or_else(|| anyhow!("not a keyp ticket: missing `{TICKET_PREFIX}` prefix"))?;
         let bytes = data_encoding::BASE32_NOPAD.decode(body.to_ascii_uppercase().as_bytes())?;
-        Ok(postcard::from_bytes(&bytes)?)
+        let ticket: Ticket = postcard::from_bytes(&bytes)?;
+        if ticket.version != TICKET_VERSION {
+            return Err(anyhow!(
+                "unsupported ticket version {} (this keyp speaks {TICKET_VERSION})",
+                ticket.version
+            ));
+        }
+        Ok(ticket)
     }
 }
 
@@ -68,6 +77,20 @@ mod tests {
         t.content_hash = Some([1u8; 32]);
         let s = t.encode().unwrap();
         assert_eq!(Ticket::decode(&s).unwrap(), t);
+    }
+
+    #[test]
+    fn rejects_a_mismatched_version() {
+        let mut t = sample();
+        t.version = TICKET_VERSION + 1;
+        let s = t.encode().unwrap();
+        let err = Ticket::decode(&s).unwrap_err().to_string();
+        assert!(
+            err.contains("version"),
+            "error should mention the version: {err}"
+        );
+        t.version = 0;
+        assert!(Ticket::decode(&t.encode().unwrap()).is_err());
     }
 
     #[test]

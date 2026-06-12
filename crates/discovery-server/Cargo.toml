@@ -20,6 +20,7 @@ keyp-identity = { path = "../identity" }
 keyp-transport = { path = "../transport" }
 anyhow.workspace = true
 tokio.workspace = true
+getrandom.workspace = true
 
 [lints]
 workspace = true
