@@ -40,11 +40,12 @@ async fn transfer(
         send_file(&mut tx, &mut rx, &send_src, |_| {})
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        conn.close();
+        server.wait_idle().await;
     });
 
     let out = out_dir.clone();
-    let received = tokio::time::timeout(Duration::from_secs(30), async move {
+    let path = tokio::time::timeout(Duration::from_secs(30), async move {
         let conn = connect_on(magic_b, SYNTHETIC_PEER_ADDR, pin).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
         let accept = |_offer: &FileEntry| true;
@@ -52,19 +53,17 @@ async fn transfer(
             .await
             .unwrap()
         {
-            ReceiveResult::Completed { path, verified, .. } => {
-                assert!(verified, "BLAKE3 verification failed");
-                path
-            }
+            ReceiveResult::Completed { path, .. } => path,
+            ReceiveResult::HashMismatch { .. } => panic!("unexpected hash mismatch"),
             ReceiveResult::Rejected => panic!("transfer was unexpectedly rejected"),
         };
-        // Keep the connection + ack stream alive so the sender reads Complete before drop.
-        (path, conn, tx, rx)
+        // Await the sender's graceful close so our Complete ack is delivered before teardown (B10).
+        conn.closed().await;
+        path
     })
     .await
     .expect("transfer timed out");
 
-    let (path, _conn, _tx, _rx) = received;
     sender_task.await.unwrap();
     let got = std::fs::read(&path).unwrap();
     assert_eq!(got, contents, "received file must match the source");

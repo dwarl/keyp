@@ -5,13 +5,18 @@
 //! sender replies with an `Offer`, the receiver accepts or rejects, then the file is streamed and
 //! verified with BLAKE3.
 
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use keyp_wire::{decode, encode, is_compatible, ControlMessage, FileEntry, PROTOCOL_VERSION};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 const CHUNK: usize = 64 * 1024;
+
+/// Upper bound on a single control message. They are tiny (`Offer` is the largest); a
+/// peer-supplied 4-byte length must not be trusted to size an allocation (B9).
+const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
 
 /// The result of a send: whether the receiver accepted and the file was transferred, or declined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,13 +30,10 @@ pub enum SendOutcome {
 pub enum ReceiveResult {
     /// The receiver declined the offer; no file was written.
     Rejected,
-    /// The transfer ran to completion.
-    Completed {
-        offer: FileEntry,
-        path: PathBuf,
-        /// Whether the received bytes matched the offered BLAKE3 hash.
-        verified: bool,
-    },
+    /// The transfer ran to completion and the BLAKE3 hash verified; the file is at `path`.
+    Completed { offer: FileEntry, path: PathBuf },
+    /// The received bytes did not match the offered hash; nothing was kept.
+    HashMismatch { offer: FileEntry },
 }
 
 /// Send `path` to the peer over the given stream pair (sender side).
@@ -58,7 +60,14 @@ where
         other => bail!("expected Hello, got {other:?}"),
     }
 
-    let entry = file_metadata(path).await?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("source path has no file name")?
+        .to_string();
+    let mut file = tokio::fs::File::open(path).await?;
+    let (size, hash) = hash_and_size(&mut file).await?;
+    let entry = FileEntry { name, size, hash };
     write_message(send, &ControlMessage::Offer { entry }).await?;
 
     match read_message(recv).await? {
@@ -67,16 +76,29 @@ where
         other => bail!("expected Accept or Reject, got {other:?}"),
     }
 
-    let mut file = tokio::fs::File::open(path).await?;
+    // Stream exactly `size` bytes (the offered hash is the contract): a file that grew is sent
+    // only up to `size`; a file that shrank trips the early-EOF guard below instead of leaving
+    // both peers waiting forever for bytes that will never come.
+    file.seek(SeekFrom::Start(0)).await?;
     let mut buf = vec![0u8; CHUNK];
+    let mut remaining = size;
     let mut sent = 0u64;
-    loop {
-        let n = file.read(&mut buf).await?;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = file.read(&mut buf[..want]).await?;
         if n == 0 {
-            break;
+            let _ = write_message(
+                send,
+                &ControlMessage::Error {
+                    message: "source file changed during send".to_string(),
+                },
+            )
+            .await;
+            bail!("source file shrank during send");
         }
         send.write_all(&buf[..n]).await?;
         sent += n as u64;
+        remaining -= n as u64;
         on_progress(sent);
     }
     send.flush().await?;
@@ -128,30 +150,80 @@ where
         .await?;
         return Ok(ReceiveResult::Rejected);
     }
-    write_message(send, &ControlMessage::Accept).await?;
 
     let path = out_dir.join(safe_file_name(&entry.name));
+    // Refuse to clobber an existing file: tell the sender and abort before accepting bytes.
+    if path.try_exists().unwrap_or(false) {
+        let _ = write_message(
+            send,
+            &ControlMessage::Reject {
+                reason: "destination file already exists".to_string(),
+            },
+        )
+        .await;
+        bail!("destination file already exists: {}", path.display());
+    }
+    write_message(send, &ControlMessage::Accept).await?;
+
     let verified = receive_bytes(recv, &path, entry.size, &entry.hash, on_progress).await?;
-
-    let ack = if verified {
-        ControlMessage::Complete
+    if verified {
+        write_message(send, &ControlMessage::Complete).await?;
+        Ok(ReceiveResult::Completed { offer: entry, path })
     } else {
-        ControlMessage::Error {
-            message: "hash mismatch".to_string(),
-        }
-    };
-    write_message(send, &ack).await?;
-
-    Ok(ReceiveResult::Completed {
-        offer: entry,
-        path,
-        verified,
-    })
+        write_message(
+            send,
+            &ControlMessage::Error {
+                message: "hash mismatch".to_string(),
+            },
+        )
+        .await?;
+        Ok(ReceiveResult::HashMismatch { offer: entry })
+    }
 }
 
-/// Stream exactly `size` bytes from `recv` into `path`, hashing as we go; returns whether the hash
-/// matched `expected`. `on_progress` is called after each chunk with cumulative bytes received.
+/// Stream exactly `size` bytes into a `.keyp-part` temp beside `final_path`, hashing as we go.
+/// On a verified hash the temp is atomically renamed to `final_path`; on a mismatch or any I/O
+/// error the temp is removed, so a partial or corrupt file is never left at the final name.
 async fn receive_bytes<R>(
+    recv: &mut R,
+    final_path: &Path,
+    size: u64,
+    expected: &[u8; 32],
+    on_progress: impl FnMut(u64),
+) -> Result<bool>
+where
+    R: AsyncRead + Unpin,
+{
+    let temp = part_path(final_path);
+    let verified = match stream_to_file(recv, &temp, size, expected, on_progress).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(e);
+        }
+    };
+    if verified {
+        tokio::fs::rename(&temp, final_path)
+            .await
+            .with_context(|| format!("finalizing {}", final_path.display()))?;
+    } else {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    Ok(verified)
+}
+
+/// The `.keyp-part` temp name beside `final_path` (same directory, so the rename is atomic).
+fn part_path(final_path: &Path) -> PathBuf {
+    let name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    final_path.with_file_name(format!("{name}.keyp-part"))
+}
+
+/// Stream exactly `size` bytes from `recv` into `path`, hashing as we go; returns whether the
+/// hash matched `expected`.
+async fn stream_to_file<R>(
     recv: &mut R,
     path: &Path,
     size: u64,
@@ -181,19 +253,11 @@ where
         on_progress(size - remaining);
     }
     file.flush().await?;
-
     Ok(hasher.finalize().as_bytes() == expected)
 }
 
-/// Read a file fully to compute its name, size, and BLAKE3 hash for the offer.
-async fn file_metadata(path: &Path) -> Result<FileEntry> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("source path has no file name")?
-        .to_string();
-
-    let mut file = tokio::fs::File::open(path).await?;
+/// Read `file` fully to compute its BLAKE3 hash and byte length (the offer's contract).
+async fn hash_and_size<F: AsyncRead + Unpin>(file: &mut F) -> Result<(u64, [u8; 32])> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     let mut size = 0u64;
@@ -205,12 +269,7 @@ async fn file_metadata(path: &Path) -> Result<FileEntry> {
         hasher.update(&buf[..n]);
         size += n as u64;
     }
-
-    Ok(FileEntry {
-        name,
-        size,
-        hash: *hasher.finalize().as_bytes(),
-    })
+    Ok((size, *hasher.finalize().as_bytes()))
 }
 
 /// Reduce a peer-supplied name to a bare file name, preventing path traversal.
@@ -232,11 +291,15 @@ async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, message: &ControlMessag
     Ok(())
 }
 
-/// Read a length-prefixed control message.
+/// Read a length-prefixed control message, refusing an implausibly large length before allocating.
 async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<ControlMessage> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
-    let mut bytes = vec![0u8; u32::from_le_bytes(len) as usize];
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_CONTROL_MESSAGE {
+        bail!("control message too large: {len} bytes (max {MAX_CONTROL_MESSAGE})");
+    }
+    let mut bytes = vec![0u8; len];
     r.read_exact(&mut bytes).await?;
     decode(&bytes)
 }
@@ -244,6 +307,105 @@ async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<ControlMessage>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn read_message_rejects_an_oversized_length_prefix() {
+        // A peer-supplied length far beyond any real control message must be refused before
+        // allocating (B9). Feed a 4-byte LE length of 0xFFFF_FFFF and nothing else.
+        let framed = u32::MAX.to_le_bytes();
+        let mut cursor = &framed[..];
+        let err = read_message(&mut cursor).await.unwrap_err().to_string();
+        assert!(err.contains("too large"), "got: {err}");
+    }
+
+    #[test]
+    fn safe_file_name_strips_paths_and_traversal() {
+        assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_file_name("/abs/secret"), "secret");
+        assert_eq!(safe_file_name("plain.txt"), "plain.txt");
+        assert_eq!(safe_file_name(".."), "download");
+        assert_eq!(safe_file_name(""), "download");
+    }
+
+    #[tokio::test]
+    async fn hash_mismatch_is_reported_and_nothing_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (mut a_rd, mut a_wr) = tokio::io::split(a);
+        let (mut b_rd, mut b_wr) = tokio::io::split(b);
+
+        let payload = b"the actual bytes".to_vec();
+        let plen = payload.len() as u64;
+        let sender = tokio::spawn(async move {
+            assert!(matches!(
+                read_message(&mut a_rd).await.unwrap(),
+                ControlMessage::Hello { .. }
+            ));
+            write_message(
+                &mut a_wr,
+                &ControlMessage::Offer {
+                    entry: FileEntry {
+                        name: "x.bin".to_string(),
+                        size: plen,
+                        hash: [0u8; 32],
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                read_message(&mut a_rd).await.unwrap(),
+                ControlMessage::Accept
+            ));
+            a_wr.write_all(&payload).await.unwrap();
+            a_wr.flush().await.unwrap();
+            match read_message(&mut a_rd).await.unwrap() {
+                ControlMessage::Error { message } => assert!(message.contains("hash")),
+                other => panic!("expected Error ack, got {other:?}"),
+            }
+        });
+
+        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_| true, |_| {})
+            .await
+            .unwrap();
+        sender.await.unwrap();
+        match result {
+            ReceiveResult::HashMismatch { offer } => assert_eq!(offer.name, "x.bin"),
+            other => panic!("expected HashMismatch, got {other:?}"),
+        }
+        assert!(!out.join("x.bin").exists(), "corrupt file must not be kept");
+        assert!(
+            !out.join("x.bin.keyp-part").exists(),
+            "temp must be cleaned up"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_overwrite_an_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("dup.bin");
+        std::fs::write(&src, b"new contents").unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("dup.bin"), b"PRECIOUS EXISTING").unwrap();
+
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (mut a_rd, mut a_wr) = tokio::io::split(a);
+        let (mut b_rd, mut b_wr) = tokio::io::split(b);
+        let sender =
+            tokio::spawn(async move { send_file(&mut a_wr, &mut a_rd, &src, |_| {}).await });
+        let recv = receive_file(&mut b_wr, &mut b_rd, &out, |_| true, |_| {}).await;
+        let _ = sender.await.unwrap();
+
+        assert!(recv.is_err(), "receiver must refuse to overwrite");
+        assert_eq!(
+            std::fs::read(out.join("dup.bin")).unwrap(),
+            b"PRECIOUS EXISTING" as &[u8],
+            "the existing file must be untouched"
+        );
+    }
 
     #[tokio::test]
     async fn transfers_a_file_and_verifies_its_hash() {
@@ -267,18 +429,66 @@ mod tests {
         sender.await.unwrap();
 
         match result {
-            ReceiveResult::Completed {
-                offer,
-                path,
-                verified,
-            } => {
-                assert!(verified);
+            ReceiveResult::Completed { offer, path } => {
                 assert_eq!(offer.name, "hello.txt");
                 assert_eq!(offer.size, contents.len() as u64);
                 assert_eq!(std::fs::read(&path).unwrap(), contents);
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn transfers_an_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("empty.bin");
+        std::fs::write(&src, b"").unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (mut a_rd, mut a_wr) = tokio::io::split(a);
+        let (mut b_rd, mut b_wr) = tokio::io::split(b);
+        let sender =
+            tokio::spawn(
+                async move { send_file(&mut a_wr, &mut a_rd, &src, |_| {}).await.unwrap() },
+            );
+        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_| true, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(sender.await.unwrap(), SendOutcome::Completed);
+        match result {
+            ReceiveResult::Completed { path, .. } => {
+                assert_eq!(std::fs::read(&path).unwrap(), b"" as &[u8]);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_bails_if_the_source_shrinks_after_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("shrinker.bin");
+        std::fs::write(&src, vec![7u8; 200_000]).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (mut a_rd, mut a_wr) = tokio::io::split(a);
+        let (mut b_rd, mut b_wr) = tokio::io::split(b);
+        let src2 = src.clone();
+        let trunc = src.clone();
+        let sender = tokio::spawn(async move {
+            // Truncate the source after the first chunk is sent, so the stream pass hits EOF early.
+            send_file(&mut a_wr, &mut a_rd, &src2, move |_| {
+                let _ = std::fs::write(&trunc, b"");
+            })
+            .await
+        });
+        let recv = receive_file(&mut b_wr, &mut b_rd, &out, |_| true, |_| {}).await;
+        let send = sender.await.unwrap();
+        assert!(send.is_err(), "sender must bail when the source shrinks");
+        assert!(recv.is_err(), "receiver must not hang; it errors out");
     }
 
     #[tokio::test]
@@ -342,7 +552,7 @@ mod tests {
             )
             .await
             .unwrap();
-            matches!(res, ReceiveResult::Completed { verified: true, .. })
+            matches!(res, ReceiveResult::Completed { .. })
         });
 
         sender.await.unwrap();

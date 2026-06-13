@@ -30,6 +30,8 @@ use keyp_wire::FileEntry;
 /// How long a published record stays valid (seconds); within the discovery server's max TTL.
 const RECORD_TTL_SECS: u64 = 300;
 const DISCOVERY_LIMIT: usize = 64 * 1024;
+/// How long the receiver waits for the sender's graceful close before tearing down anyway (B10).
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(name = "keyp", about = "Secure 1:1 P2P file transfer by key", version)]
@@ -285,6 +287,10 @@ async fn serve_one_transfer(
             return Err(CliError::Declined);
         }
     }
+    // Graceful close: the receiver keeps its endpoint alive until it sees this, so its `Complete`
+    // ack is delivered before either side tears down (B10).
+    connection.close();
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
     Ok(())
 }
 
@@ -426,6 +432,10 @@ async fn relay_receive(
     let (mut tx, mut rx) = connection.open_bi().await.map_err(CliError::Network)?;
     let result = receive_and_report(&mut tx, &mut rx, &out, yes, bar).await;
     watcher.abort();
+    if result.is_ok() {
+        // Wait for the sender's graceful close so our `Complete` ack is delivered first (B10).
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, connection.closed()).await;
+    }
     result
 }
 
@@ -469,6 +479,10 @@ async fn send_direct(path: PathBuf, listen: SocketAddr) -> std::result::Result<(
             return Err(CliError::Declined);
         }
     }
+    // Graceful close: the receiver keeps its endpoint alive until it sees this, so its `Complete`
+    // ack is delivered before either side tears down (B10).
+    connection.close();
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
     Ok(())
 }
 
@@ -483,7 +497,13 @@ async fn recv_direct(
         None => println!("warning: sender presented no certificate"),
     }
     let (mut tx, mut rx) = connection.open_bi().await.map_err(CliError::Network)?;
-    receive_and_report(&mut tx, &mut rx, &out, yes, Arc::new(StdMutex::new(None))).await
+    let result =
+        receive_and_report(&mut tx, &mut rx, &out, yes, Arc::new(StdMutex::new(None))).await;
+    if result.is_ok() {
+        // Wait for the sender's graceful close so our `Complete` ack is delivered first (B10).
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, connection.closed()).await;
+    }
+    result
 }
 
 // ---- shared ------------------------------------------------------------------------------------
@@ -523,17 +543,16 @@ async fn receive_and_report(
             println!("declined.");
             return Err(CliError::Declined);
         }
-        ReceiveResult::Completed {
-            offer,
-            path,
-            verified,
-        } => {
-            let status = if verified { "verified" } else { "MISMATCH" };
-            println!("received {} ({} bytes) [{status}]", offer.name, offer.size);
+        ReceiveResult::Completed { offer, path } => {
+            println!("received {} ({} bytes) [verified]", offer.name, offer.size);
             println!("saved to {}", path.display());
-            if !verified {
-                return Err(CliError::Verification);
-            }
+        }
+        ReceiveResult::HashMismatch { offer } => {
+            println!(
+                "received {} ({} bytes) [MISMATCH] — discarded",
+                offer.name, offer.size
+            );
+            return Err(CliError::Verification);
         }
     }
     Ok(())

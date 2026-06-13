@@ -90,7 +90,8 @@ async fn file_transfers_by_key_through_relay_and_discovery() {
         send_file(&mut tx, &mut rx, &send_src, |_| {})
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        conn.close();
+        server.wait_idle().await;
     });
 
     let out = out_dir.clone();
@@ -119,20 +120,17 @@ async fn file_transfers_by_key_through_relay_and_discovery() {
             .await
             .unwrap()
         {
-            ReceiveResult::Completed { path, verified, .. } => {
-                assert!(verified, "BLAKE3 verification failed");
-                path
-            }
+            ReceiveResult::Completed { path, .. } => path,
+            ReceiveResult::HashMismatch { .. } => panic!("unexpected hash mismatch"),
             ReceiveResult::Rejected => panic!("transfer was unexpectedly rejected"),
         };
-        // Keep the receiver's connection and ack stream alive past this block so the sender reads
-        // the Complete ack before the stream is dropped (a dropped unfinished stream resets).
-        (path, conn, tx, rx)
+        // Await the sender's graceful close so our Complete ack is delivered before teardown (B10).
+        conn.closed().await;
+        path
     })
     .await
     .expect("by-key transfer timed out");
 
-    let (received_path, _conn, _tx, _rx) = received_path;
     sender_task.await.unwrap();
     assert_eq!(std::fs::read(&received_path).unwrap(), contents);
 }

@@ -79,6 +79,12 @@ impl Server {
             }
         }
     }
+
+    /// Wait until every connection on this endpoint has cleanly drained — flushes a graceful
+    /// `Connection::close` so the peer reliably sees it before teardown.
+    pub async fn wait_idle(&self) {
+        self.endpoint.wait_idle().await;
+    }
 }
 
 /// Connect to a sender at `addr` (the receiver side).
@@ -150,6 +156,19 @@ impl Connection {
     /// Remote (peer) address of this connection.
     pub fn remote_address(&self) -> SocketAddr {
         self.inner.remote_address()
+    }
+
+    /// Initiate a graceful application close (code 0, reason `done`). The CONNECTION_CLOSE frame
+    /// is delivered by the endpoint driver, so the closing side must keep its endpoint alive
+    /// until drained (see [`Server::wait_idle`], or hold the client endpoint while awaiting
+    /// `closed`).
+    pub fn close(&self) {
+        self.inner.close(0u32.into(), b"done");
+    }
+
+    /// Resolve once the connection has closed (peer close or transport error).
+    pub async fn closed(&self) {
+        let _ = self.inner.closed().await;
     }
 }
 

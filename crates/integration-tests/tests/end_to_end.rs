@@ -1,7 +1,5 @@
 //! End-to-end transfer over a real QUIC loopback connection, exercising transport + core together.
 
-use std::time::Duration;
-
 use keyp_core::{receive_file, send_file, ReceiveResult};
 use keyp_identity::Identity;
 use keyp_transport::{connect, Server};
@@ -25,8 +23,8 @@ async fn direct_transfer_over_quic_is_verified() {
         let connection = server.accept().await.unwrap();
         let (mut tx, mut rx) = connection.accept_bi().await.unwrap();
         send_file(&mut tx, &mut rx, &src, |_| {}).await.unwrap();
-        // Hold the endpoint open until the receiver has finished reading.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        connection.close();
+        server.wait_idle().await;
     });
 
     let connection = connect(addr).await.unwrap();
@@ -40,15 +38,12 @@ async fn direct_transfer_over_quic_is_verified() {
     let result = receive_file(&mut tx, &mut rx, &out, |_| true, |_| {})
         .await
         .unwrap();
+    // Await the sender's graceful close so our Complete ack is delivered before teardown (B10).
+    connection.closed().await;
     sender.await.unwrap();
 
     match result {
-        ReceiveResult::Completed {
-            offer,
-            path,
-            verified,
-        } => {
-            assert!(verified, "hash should match");
+        ReceiveResult::Completed { offer, path } => {
             assert_eq!(offer.name, "payload.bin");
             assert_eq!(offer.size, data.len() as u64);
             assert_eq!(std::fs::read(&path).unwrap(), data);
