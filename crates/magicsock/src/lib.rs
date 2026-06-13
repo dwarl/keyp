@@ -14,7 +14,7 @@
 //! There is exactly **one** socket reader: the `reader` background task. It demuxes every incoming
 //! datagram:
 //! - relay `Data` / direct `Data` → pushed into `quic_rx` so `poll_recv` can deliver to quinn
-//! - relay `Reflexive` / `Signal` → pushed into `inbound_tx` for the ICE task
+//! - relay `RegisterAck` / `Signal` → pushed into `inbound_tx` for the ICE task
 //!
 //! `poll_recv` drains `quic_rx` (a channel) instead of reading the socket directly. This keeps
 //! the ownership model clean: one reader, multiple consumers.
@@ -54,6 +54,14 @@ pub const SYNTHETIC_PEER_ADDR: SocketAddr =
 /// How often the session slot is re-registered with the relay.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Bounded queue of decoded QUIC datagrams awaiting quinn. When full, new datagrams are dropped —
+/// exactly what plain UDP would do in the kernel; QUIC absorbs the loss. An unbounded queue would
+/// convert a datagram flood into unbounded heap growth.
+const QUIC_QUEUE: usize = 512;
+
+/// Bounded queue of inbound ICE/relay signals awaiting the ICE task (same drop-on-full rationale).
+const SIGNAL_QUEUE: usize = 256;
+
 /// End the reader task only after this many recv failures in a row — a transient socket error
 /// must not permanently kill the connection's receive path (quinn would see `BrokenPipe`).
 const MAX_CONSECUTIVE_RECV_ERRORS: usize = 100;
@@ -68,12 +76,12 @@ pub struct MagicSocket {
     /// Set to `Some(peer_addr)` once a direct path is nominated; read by `try_send`.
     active_direct: Arc<Mutex<Option<SocketAddr>>>,
     /// Decoded QUIC payloads ready for `poll_recv` to hand to quinn.
-    /// The `Mutex` is never actually contended — it exists only because `UnboundedReceiver` is
+    /// The `Mutex` is never actually contended — it exists only because `Receiver` is
     /// `!Sync` and quinn calls `poll_recv` through a shared `&self` reference.
-    quic_rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    quic_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     // Kept alive so the ICE task's inbound_rx doesn't see a disconnected channel on drop.
     #[allow(dead_code)]
-    inbound_tx: mpsc::UnboundedSender<InboundSignal>,
+    inbound_tx: mpsc::Sender<InboundSignal>,
     keepalive: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
     ice_task: tokio::task::JoinHandle<()>,
@@ -112,32 +120,47 @@ impl MagicSocket {
             version: RELAY_VERSION,
             session_id,
             role,
+            token: None,
         })
         .encode()?;
         // Wait for the socket to be writable, then send the initial registration.
-        // The keepalive task retransmits on the interval; try_send_to is used there because by
+        // The keepalive task re-registers on the interval; try_send_to is used there because by
         // that point the socket's writable readiness has already been observed.
         std::future::poll_fn(|cx| socket.poll_send_ready(cx)).await?;
         let _ = socket.try_send_to(&register, relay_addr);
 
+        // The slot token from the relay's ack; every re-registration must echo it (relay v3).
+        let relay_token: Arc<Mutex<Option<[u8; 16]>>> = Arc::new(Mutex::new(None));
+
         let keepalive_socket = socket.clone();
+        let keepalive_token = relay_token.clone();
         let keepalive = tokio::spawn(async move {
             let mut interval = tokio::time::interval(KEEPALIVE_INTERVAL);
             interval.tick().await; // consume the immediate first tick; we just registered
             loop {
                 interval.tick().await;
-                let _ = keepalive_socket.try_send_to(&register, relay_addr);
+                let token = *keepalive_token.lock().expect("relay token mutex poisoned");
+                let body = RegisterBody {
+                    version: RELAY_VERSION,
+                    session_id,
+                    role,
+                    token,
+                };
+                if let Ok(frame) = RelayFrame::Register(body).encode() {
+                    let _ = keepalive_socket.try_send_to(&frame, relay_addr);
+                }
             }
         });
 
         let state = Arc::new(Mutex::new(IceState::default()));
         let active_direct = Arc::new(Mutex::new(None::<SocketAddr>));
         let controlling = matches!(role, Role::B);
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<InboundSignal>();
-        let (quic_tx, quic_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (inbound_tx, inbound_rx) = mpsc::channel::<InboundSignal>(SIGNAL_QUEUE);
+        let (quic_tx, quic_rx) = mpsc::channel::<Vec<u8>>(QUIC_QUEUE);
 
         let reader_socket = socket.clone();
         let reader_inbound_tx = inbound_tx.clone();
+        let reader_token = relay_token.clone();
         let reader = tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             let mut consecutive_errors = 0usize;
@@ -162,27 +185,31 @@ impl MagicSocket {
                 if src == relay_addr {
                     match RelayFrame::decode(data) {
                         Ok(RelayFrame::Data { payload, .. }) => {
-                            let _ = quic_tx.send(payload);
+                            let _ = quic_tx.try_send(payload);
                         }
-                        Ok(RelayFrame::Reflexive { observed }) => {
-                            let _ =
-                                reader_inbound_tx.send(InboundSignal::Reflexive(observed.into()));
+                        Ok(RelayFrame::RegisterAck(ack)) => {
+                            *reader_token.lock().expect("relay token mutex poisoned") =
+                                Some(ack.token);
+                            let _ = reader_inbound_tx
+                                .try_send(InboundSignal::Reflexive(ack.observed.into()));
                         }
                         Ok(RelayFrame::Signal { payload, .. }) => {
-                            let _ = reader_inbound_tx.send(InboundSignal::Signal(payload));
+                            let _ = reader_inbound_tx.try_send(InboundSignal::Signal(payload));
                         }
                         _ => {}
                     }
                 } else {
                     match decode_direct(data) {
                         Ok(DirectFrame::Data(payload)) => {
-                            let _ = quic_tx.send(payload);
+                            let _ = quic_tx.try_send(payload);
                         }
                         Ok(DirectFrame::Ping(body)) => {
-                            let _ = reader_inbound_tx.send(InboundSignal::Ping { from: src, body });
+                            let _ =
+                                reader_inbound_tx.try_send(InboundSignal::Ping { from: src, body });
                         }
                         Ok(DirectFrame::Pong(body)) => {
-                            let _ = reader_inbound_tx.send(InboundSignal::Pong { from: src, body });
+                            let _ =
+                                reader_inbound_tx.try_send(InboundSignal::Pong { from: src, body });
                         }
                         Err(_) => {}
                     }
@@ -323,11 +350,13 @@ impl UdpPoller for MagicPoller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keyp_wire::relay::RegisterAckBody;
     use std::collections::HashMap;
     use std::time::Duration;
 
-    /// A minimal in-process relay: pairs peers by session id, sends `Reflexive` on Register, and
-    /// forwards `Data` and `Signal` frames to the other registered peer(s).
+    /// A minimal in-process relay: pairs peers by session id, sends `RegisterAck` (with a fixed
+    /// token — tokens are not enforced here) on Register, and forwards `Data` and `Signal`
+    /// frames to the other registered peer(s).
     async fn spawn_test_relay() -> SocketAddr {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
@@ -342,7 +371,8 @@ mod tests {
                         if !slots.contains(&src) {
                             slots.push(src);
                         }
-                        if let Ok(bytes) = (RelayFrame::Reflexive {
+                        if let Ok(bytes) = RelayFrame::RegisterAck(RegisterAckBody {
+                            token: [7u8; 16],
                             observed: src.into(),
                         })
                         .encode()
@@ -368,7 +398,7 @@ mod tests {
                             }
                         }
                     }
-                    Ok(RelayFrame::Reflexive { .. }) | Err(_) => {}
+                    Ok(RelayFrame::RegisterAck(_)) | Err(_) => {}
                 }
             }
         });

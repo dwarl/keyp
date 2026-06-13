@@ -97,6 +97,18 @@ async fn run_actions(
     }
 }
 
+/// OS-random seed for probe tx_ids; falls back to a clock-derived value rather than panicking.
+fn random_txid_seed() -> u64 {
+    let mut b = [0u8; 8];
+    match getrandom::getrandom(&mut b) {
+        Ok(()) => u64::from_le_bytes(b),
+        Err(_) => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15),
+    }
+}
+
 /// Remote candidate addresses currently known, highest priority first.
 fn remote_addrs(state: &Arc<Mutex<IceState>>) -> Vec<SocketAddr> {
     let mut cands = state
@@ -117,7 +129,7 @@ pub async fn run_ice(
     controlling: bool,
     state: Arc<Mutex<IceState>>,
     active_direct: Arc<Mutex<Option<SocketAddr>>>,
-    mut inbound_rx: mpsc::UnboundedReceiver<InboundSignal>,
+    mut inbound_rx: mpsc::Receiver<InboundSignal>,
 ) {
     {
         let host = socket.host_candidates();
@@ -133,7 +145,7 @@ pub async fn run_ice(
         tokio::time::sleep(ANNOUNCE_INTERVAL).await;
     }
 
-    let mut engine = CheckEngine::new(controlling, Instant::now());
+    let mut engine = CheckEngine::new(controlling, Instant::now(), random_txid_seed());
     let mut tick = tokio::time::interval(TICK_INTERVAL);
 
     loop {

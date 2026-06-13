@@ -8,12 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::WireAddr;
 
 /// Relay protocol version. Bump on any incompatible change below.
-pub const RELAY_VERSION: u16 = 2;
+/// v3: per-slot capability tokens — `RegisterBody.token` + the `RegisterAck` reply (which
+/// replaces the v2 `Reflexive` frame).
+pub const RELAY_VERSION: u16 = 3;
 
 const TAG_DATA: u8 = 0x01;
 const TAG_REGISTER: u8 = 0x02;
-const TAG_REFLEXIVE: u8 = 0x03;
+// 0x03 was `Reflexive` in v2 — retired, never reuse.
 const TAG_SIGNAL: u8 = 0x04;
+const TAG_REGISTER_ACK: u8 = 0x05;
 
 /// Which of a session's two slots a peer occupies. Slot key only — never an authorization. §6.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +31,18 @@ pub struct RegisterBody {
     pub version: u16,
     pub session_id: [u8; 16],
     pub role: Role,
+    /// `None` on the first registration; the slot token from the ack on every re-registration
+    /// (keepalive / NAT rebind). The relay refuses a re-register for an occupied slot without
+    /// the right token — an observer who learns the session id can no longer steal the slot.
+    pub token: Option<[u8; 16]>,
+}
+
+/// Body of a `RegisterAck` frame (postcard after the tag byte): relay → registrant reply
+/// carrying the slot's capability token and the address the relay observed (server-reflexive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterAckBody {
+    pub token: [u8; 16],
+    pub observed: WireAddr,
 }
 
 /// A frame on the peer↔relay UDP path.
@@ -40,8 +55,8 @@ pub enum RelayFrame {
     },
     /// A peer announcing/refreshing its presence in a session slot.
     Register(RegisterBody),
-    /// Relay → peer: the external address the relay observed for the peer (server-reflexive).
-    Reflexive { observed: WireAddr },
+    /// Relay → peer: registration accepted; carries the slot token + the observed address.
+    RegisterAck(RegisterAckBody),
     /// Peer → relay → other peer: opaque signaling bytes (a postcard `CandidateList`).
     Signal {
         session_id: [u8; 16],
@@ -69,10 +84,10 @@ impl RelayFrame {
                 out.extend_from_slice(&postcard::to_allocvec(body)?);
                 Ok(out)
             }
-            RelayFrame::Reflexive { observed } => {
+            RelayFrame::RegisterAck(body) => {
                 let mut out = Vec::new();
-                out.push(TAG_REFLEXIVE);
-                out.extend_from_slice(&postcard::to_allocvec(observed)?);
+                out.push(TAG_REGISTER_ACK);
+                out.extend_from_slice(&postcard::to_allocvec(body)?);
                 Ok(out)
             }
             RelayFrame::Signal {
@@ -105,9 +120,7 @@ impl RelayFrame {
                 })
             }
             TAG_REGISTER => Ok(RelayFrame::Register(postcard::from_bytes(rest)?)),
-            TAG_REFLEXIVE => Ok(RelayFrame::Reflexive {
-                observed: postcard::from_bytes(rest)?,
-            }),
+            TAG_REGISTER_ACK => Ok(RelayFrame::RegisterAck(postcard::from_bytes(rest)?)),
             TAG_SIGNAL => {
                 if rest.len() < 16 {
                     return Err(anyhow!("relay Signal frame too short for a session id"));
@@ -151,6 +164,18 @@ mod tests {
             version: RELAY_VERSION,
             session_id: [2u8; 16],
             role: Role::B,
+            token: Some([7u8; 16]),
+        });
+        assert_eq!(RelayFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
+    }
+
+    #[test]
+    fn register_frame_round_trips_without_a_token() {
+        let frame = RelayFrame::Register(RegisterBody {
+            version: RELAY_VERSION,
+            session_id: [2u8; 16],
+            role: Role::A,
+            token: None,
         });
         assert_eq!(RelayFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
     }
@@ -172,13 +197,20 @@ mod tests {
     }
 
     #[test]
-    fn reflexive_frame_round_trips() {
-        let observed: crate::WireAddr = "198.51.100.4:50000"
-            .parse::<std::net::SocketAddr>()
-            .unwrap()
-            .into();
-        let frame = RelayFrame::Reflexive { observed };
+    fn register_ack_round_trips() {
+        let frame = RelayFrame::RegisterAck(RegisterAckBody {
+            token: [9u8; 16],
+            observed: "198.51.100.4:50000"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+        });
         assert_eq!(RelayFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
+    }
+
+    #[test]
+    fn retired_reflexive_tag_is_rejected() {
+        assert!(RelayFrame::decode(&[0x03, 0, 0]).is_err());
     }
 
     #[test]
@@ -206,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_version_is_two() {
-        assert_eq!(RELAY_VERSION, 2);
+    fn relay_version_is_three() {
+        assert_eq!(RELAY_VERSION, 3);
     }
 }

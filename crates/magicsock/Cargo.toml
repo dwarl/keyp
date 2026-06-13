@@ -11,6 +11,7 @@ keyp-wire = { path = "../wire" }
 quinn.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 keyp-transport = { path = "../transport" }

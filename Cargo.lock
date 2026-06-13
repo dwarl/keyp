@@ -778,6 +778,7 @@ name = "keyp-magicsock"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "getrandom 0.2.17",
  "keyp-identity",
  "keyp-transport",
  "keyp-wire",
@@ -801,6 +802,7 @@ name = "keyp-relay-server"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "getrandom 0.2.17",
  "keyp-wire",
  "tokio",
 ]
