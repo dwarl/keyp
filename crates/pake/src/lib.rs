@@ -18,15 +18,15 @@ pub struct Code {
 
 impl Code {
     /// Generate a code for an allocated `nameplate`, with two random words from the wordlist.
-    pub fn generate(nameplate: u64) -> Self {
+    pub fn generate(nameplate: u64) -> Result<Self> {
         let mut idx = [0u8; 2];
-        getrandom::getrandom(&mut idx).expect("getrandom");
+        getrandom::getrandom(&mut idx).map_err(|e| anyhow!("getrandom: {e}"))?;
         let w1 = wordlist::WORDS[idx[0] as usize];
         let w2 = wordlist::WORDS[idx[1] as usize];
-        Self {
+        Ok(Self {
             nameplate,
             full: format!("{nameplate}-{w1}-{w2}"),
-        }
+        })
     }
 
     /// Parse `<nameplate>-<word>-<word>`, normalizing user input (whitespace, case, leading
@@ -133,9 +133,10 @@ impl SessionKey {
             Side::A => "keyp pake v1 seal A->B",
             Side::B => "keyp pake v1 seal B->A",
         };
-        let k = blake3::derive_key(ctx, &self.shared);
+        let k = zeroize::Zeroizing::new(blake3::derive_key(ctx, &self.shared));
         ring::aead::LessSafeKey::new(
-            ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, &k).expect("32-byte key"),
+            ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, k.as_ref())
+                .expect("32-byte key"),
         )
     }
 
@@ -170,13 +171,20 @@ impl SessionKey {
     }
 }
 
+impl Drop for SessionKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.shared.zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn code_round_trips_and_parses_nameplate() {
-        let code = Code::generate(7);
+        let code = Code::generate(7).unwrap();
         assert_eq!(code.nameplate, 7);
         let s = code.to_string();
         assert!(s.starts_with("7-"));
@@ -202,7 +210,7 @@ mod tests {
 
     #[test]
     fn equal_codes_derive_equal_key_and_confirm() {
-        let code = Code::generate(3);
+        let code = Code::generate(3).unwrap();
         let (a, b) = run_pake(&code, &code);
         assert!(b.verify_peer_confirmation(Side::A, &a.confirmation(Side::A)));
         assert!(a.verify_peer_confirmation(Side::B, &b.confirmation(Side::B)));
@@ -210,13 +218,16 @@ mod tests {
 
     #[test]
     fn different_codes_fail_confirmation() {
-        let (a, b) = run_pake(&Code::generate(3), &Code::parse("3-other-words").unwrap());
+        let (a, b) = run_pake(
+            &Code::generate(3).unwrap(),
+            &Code::parse("3-other-words").unwrap(),
+        );
         assert!(!b.verify_peer_confirmation(Side::A, &a.confirmation(Side::A)));
     }
 
     #[test]
     fn aead_seal_open_round_trips_and_detects_tamper() {
-        let code = Code::generate(5);
+        let code = Code::generate(5).unwrap();
         let (a, b) = run_pake(&code, &code);
         let mut sealed = a.seal(Side::A, b"connection info");
         assert_eq!(b.open(Side::A, &sealed).unwrap(), b"connection info");
@@ -226,7 +237,7 @@ mod tests {
 
     #[test]
     fn seal_is_direction_separated() {
-        let code = Code::generate(5);
+        let code = Code::generate(5).unwrap();
         let (a, b) = run_pake(&code, &code);
         let sealed = a.seal(Side::A, b"connection info");
         // Opening with the wrong direction must fail: the A->B and B->A keys are distinct, so a
@@ -265,7 +276,7 @@ mod tests {
         // confirmation tag. Symmetric-mode SPAKE2 may or may not derive a key from a reflected
         // message; either way the direction-separated confirmation contexts must reject the
         // echoed tag, so the handshake can never "confirm" against a mirror.
-        let code = Code::generate(4);
+        let code = Code::generate(4).unwrap();
         let (state_a, msg_a) = start(&code);
         match state_a.finish(&msg_a) {
             Err(_) => {} // rejected outright — also fine
@@ -281,7 +292,10 @@ mod tests {
 
     #[test]
     fn different_codes_cannot_open_each_others_seal() {
-        let (a, b) = run_pake(&Code::generate(3), &Code::parse("3-other-words").unwrap());
+        let (a, b) = run_pake(
+            &Code::generate(3).unwrap(),
+            &Code::parse("3-other-words").unwrap(),
+        );
         let sealed = a.seal(Side::A, b"data");
         assert!(
             b.open(Side::A, &sealed).is_err(),

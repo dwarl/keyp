@@ -154,7 +154,7 @@ pub async fn sender_claim(mailbox_addr: SocketAddr) -> Result<SenderHandshake> {
         MailboxResponse::Error { message } => bail!("mailbox error: {message}"),
         other => bail!("mailbox rejected claim: {other:?}"),
     };
-    let code = Code::generate(nameplate);
+    let code = Code::generate(nameplate)?;
     let (state, msg) = start(&code);
     let client = MailboxClient {
         addr: mailbox_addr,

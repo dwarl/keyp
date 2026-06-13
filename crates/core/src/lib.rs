@@ -5,12 +5,34 @@
 //! sender replies with an `Offer`, the receiver accepts or rejects, then the file is streamed and
 //! verified with BLAKE3.
 
+use std::io;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
 use keyp_wire::{decode, encode, is_compatible, ControlMessage, FileEntry, PROTOCOL_VERSION};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+
+/// A transfer-protocol failure, typed so the CLI can map it to a precise exit code.
+#[derive(thiserror::Error, Debug)]
+pub enum CoreError {
+    /// A stream or local-file I/O error (mid-transfer this is, to a script, a network failure).
+    #[error("i/o error: {0}")]
+    Io(#[from] io::Error),
+    /// A malformed or unexpected control message from the peer.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    /// The peer sent an explicit `Error` control message.
+    #[error("the peer reported an error: {0}")]
+    PeerReported(String),
+    /// The peer announced an incompatible protocol version.
+    #[error("incompatible protocol version {0}")]
+    IncompatibleVersion(u16),
+    /// The destination file already exists; we refuse to overwrite it.
+    #[error("destination file already exists: {0}")]
+    DestinationExists(PathBuf),
+}
+
+type CoreResult<T> = std::result::Result<T, CoreError>;
 
 const CHUNK: usize = 64 * 1024;
 
@@ -45,7 +67,7 @@ pub async fn send_file<S, R>(
     recv: &mut R,
     path: &Path,
     mut on_progress: impl FnMut(u64),
-) -> Result<SendOutcome>
+) -> CoreResult<SendOutcome>
 where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -55,15 +77,19 @@ where
         ControlMessage::Hello { protocol_version } => {
             let message = format!("incompatible protocol version {protocol_version}");
             let _ = write_message(send, &ControlMessage::Error { message }).await;
-            bail!("peer protocol version {protocol_version} is incompatible");
+            return Err(CoreError::IncompatibleVersion(protocol_version));
         }
-        other => bail!("expected Hello, got {other:?}"),
+        other => {
+            return Err(CoreError::Protocol(format!(
+                "expected Hello, got {other:?}"
+            )))
+        }
     }
 
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .context("source path has no file name")?
+        .ok_or_else(|| CoreError::Protocol("source path has no file name".to_string()))?
         .to_string();
     let mut file = tokio::fs::File::open(path).await?;
     let (size, hash) = hash_and_size(&mut file).await?;
@@ -73,7 +99,11 @@ where
     match read_message(recv).await? {
         ControlMessage::Accept => {}
         ControlMessage::Reject { .. } => return Ok(SendOutcome::Declined),
-        other => bail!("expected Accept or Reject, got {other:?}"),
+        other => {
+            return Err(CoreError::Protocol(format!(
+                "expected Accept or Reject, got {other:?}"
+            )))
+        }
     }
 
     // Stream exactly `size` bytes (the offered hash is the contract): a file that grew is sent
@@ -94,7 +124,9 @@ where
                 },
             )
             .await;
-            bail!("source file shrank during send");
+            return Err(CoreError::Protocol(
+                "source file changed during send".to_string(),
+            ));
         }
         send.write_all(&buf[..n]).await?;
         sent += n as u64;
@@ -105,8 +137,10 @@ where
 
     match read_message(recv).await? {
         ControlMessage::Complete => Ok(SendOutcome::Completed),
-        ControlMessage::Error { message } => bail!("receiver reported: {message}"),
-        other => bail!("expected Complete, got {other:?}"),
+        ControlMessage::Error { message } => Err(CoreError::PeerReported(message)),
+        other => Err(CoreError::Protocol(format!(
+            "expected Complete, got {other:?}"
+        ))),
     }
 }
 
@@ -120,7 +154,7 @@ pub async fn receive_file<S, R, F>(
     out_dir: &Path,
     decide: F,
     on_progress: impl FnMut(u64),
-) -> Result<ReceiveResult>
+) -> CoreResult<ReceiveResult>
 where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
@@ -136,8 +170,12 @@ where
 
     let entry = match read_message(recv).await? {
         ControlMessage::Offer { entry } => entry,
-        ControlMessage::Error { message } => bail!("sender error: {message}"),
-        other => bail!("expected Offer, got {other:?}"),
+        ControlMessage::Error { message } => return Err(CoreError::PeerReported(message)),
+        other => {
+            return Err(CoreError::Protocol(format!(
+                "expected Offer, got {other:?}"
+            )))
+        }
     };
 
     if !decide(&entry) {
@@ -161,7 +199,7 @@ where
             },
         )
         .await;
-        bail!("destination file already exists: {}", path.display());
+        return Err(CoreError::DestinationExists(path.clone()));
     }
     write_message(send, &ControlMessage::Accept).await?;
 
@@ -190,7 +228,7 @@ async fn receive_bytes<R>(
     size: u64,
     expected: &[u8; 32],
     on_progress: impl FnMut(u64),
-) -> Result<bool>
+) -> CoreResult<bool>
 where
     R: AsyncRead + Unpin,
 {
@@ -203,9 +241,7 @@ where
         }
     };
     if verified {
-        tokio::fs::rename(&temp, final_path)
-            .await
-            .with_context(|| format!("finalizing {}", final_path.display()))?;
+        tokio::fs::rename(&temp, final_path).await?;
     } else {
         let _ = tokio::fs::remove_file(&temp).await;
     }
@@ -229,7 +265,7 @@ async fn stream_to_file<R>(
     size: u64,
     expected: &[u8; 32],
     mut on_progress: impl FnMut(u64),
-) -> Result<bool>
+) -> CoreResult<bool>
 where
     R: AsyncRead + Unpin,
 {
@@ -242,10 +278,10 @@ where
         let want = remaining.min(buf.len() as u64) as usize;
         let n = recv.read(&mut buf[..want]).await?;
         if n == 0 {
-            bail!(
+            return Err(CoreError::Protocol(format!(
                 "connection closed after {} of {size} bytes",
                 size - remaining
-            );
+            )));
         }
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).await?;
@@ -257,7 +293,7 @@ where
 }
 
 /// Read `file` fully to compute its BLAKE3 hash and byte length (the offer's contract).
-async fn hash_and_size<F: AsyncRead + Unpin>(file: &mut F) -> Result<(u64, [u8; 32])> {
+async fn hash_and_size<F: AsyncRead + Unpin>(file: &mut F) -> CoreResult<(u64, [u8; 32])> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     let mut size = 0u64;
@@ -272,19 +308,29 @@ async fn hash_and_size<F: AsyncRead + Unpin>(file: &mut F) -> Result<(u64, [u8; 
     Ok((size, *hasher.finalize().as_bytes()))
 }
 
-/// Reduce a peer-supplied name to a bare file name, preventing path traversal.
+/// Reduce a peer-supplied name to a bare, control-character-free file name (prevents path
+/// traversal AND keeps newlines/escape sequences out of the on-disk name and any echo of it).
 fn safe_file_name(name: &str) -> String {
-    Path::new(name)
+    let base = Path::new(name)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("download")
-        .to_string()
+        .unwrap_or("download");
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Write a length-prefixed control message.
-async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, message: &ControlMessage) -> Result<()> {
-    let bytes = encode(message)?;
-    let len = u32::try_from(bytes.len()).context("message too large")?;
+async fn write_message<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    message: &ControlMessage,
+) -> CoreResult<()> {
+    let bytes = encode(message).map_err(|e| CoreError::Protocol(format!("encode: {e}")))?;
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| CoreError::Protocol("control message too large to frame".to_string()))?;
     w.write_all(&len.to_le_bytes()).await?;
     w.write_all(&bytes).await?;
     w.flush().await?;
@@ -292,16 +338,18 @@ async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, message: &ControlMessag
 }
 
 /// Read a length-prefixed control message, refusing an implausibly large length before allocating.
-async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> Result<ControlMessage> {
+async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> CoreResult<ControlMessage> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
     if len > MAX_CONTROL_MESSAGE {
-        bail!("control message too large: {len} bytes (max {MAX_CONTROL_MESSAGE})");
+        return Err(CoreError::Protocol(format!(
+            "control message too large: {len} bytes (max {MAX_CONTROL_MESSAGE})"
+        )));
     }
     let mut bytes = vec![0u8; len];
     r.read_exact(&mut bytes).await?;
-    decode(&bytes)
+    decode(&bytes).map_err(|e| CoreError::Protocol(format!("decode: {e}")))
 }
 
 #[cfg(test)]
@@ -325,6 +373,13 @@ mod tests {
         assert_eq!(safe_file_name("plain.txt"), "plain.txt");
         assert_eq!(safe_file_name(".."), "download");
         assert_eq!(safe_file_name(""), "download");
+    }
+
+    #[test]
+    fn safe_file_name_strips_control_characters() {
+        assert_eq!(safe_file_name("a\u{1b}[2Jb.txt"), "a[2Jb.txt");
+        assert_eq!(safe_file_name("line\nbreak"), "linebreak");
+        assert_eq!(safe_file_name("\u{7}\u{8}"), "download");
     }
 
     #[tokio::test]

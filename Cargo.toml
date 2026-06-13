@@ -17,6 +17,7 @@ authors = ["keyp authors"]
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 blake3 = "1"
 anyhow = "1"
+thiserror = "1"
 tempfile = "3"
 # Protocol message serialization. serde derives (de)serialization; postcard is a compact binary
 # format well suited to wire protocols.
@@ -43,6 +44,8 @@ indicatif = "0.17"
 spake2 = "0.4"
 # AEAD (ChaCha20-Poly1305) for sealing PAKE-protected connection info; same `ring` backend as rustls.
 ring = "0.17"
+# Wipe PAKE shared-secret and derived-key bytes from memory on drop.
+zeroize = "1"
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

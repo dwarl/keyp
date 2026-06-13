@@ -12,6 +12,7 @@ ring.workspace = true
 blake3.workspace = true
 getrandom.workspace = true
 anyhow.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

@@ -87,7 +87,13 @@ impl Server {
     }
 }
 
-/// Connect to a sender at `addr` (the receiver side).
+/// Connect to a server at `addr`, **trust-on-first-use**: this accepts ANY server certificate and
+/// reads the peer's fingerprint without verifying it.
+///
+/// Use this ONLY for the deliberately-untrusted discovery/mailbox servers and the dev/LAN
+/// `--connect` mode. The authenticated file-transfer path MUST use [`connect_on`] (identity-pinned
+/// from the ticket); never route an authenticated transfer through `connect`. A future
+/// `dangerous-lan` cargo feature could gate the dev/LAN modes out of release builds.
 pub async fn connect(addr: SocketAddr) -> Result<Connection> {
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?;
     endpoint.set_default_client_config(client_config()?);
@@ -266,7 +272,8 @@ fn client_config_pinned(pinned: [u8; 32]) -> Result<quinn::ClientConfig> {
     )))
 }
 
-/// A TLS verifier that accepts any server certificate (trust on first use for S1).
+/// Accepts any server certificate — trust-on-first-use; see [`connect`]. Never use on an
+/// authenticated path.
 #[derive(Debug)]
 struct AcceptAnyServerCert {
     provider: Arc<rustls::crypto::CryptoProvider>,
@@ -336,6 +343,9 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerCert {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        // The SPKI fingerprint pin is the entire trust decision; the certificate's X.509 validity
+        // period and chain are intentionally NOT checked — a self-signed identity cert has no
+        // meaningful notBefore/notAfter or issuing CA.
         let fingerprint = fingerprint_bytes_from_certificate(end_entity).ok_or(
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding),
         )?;

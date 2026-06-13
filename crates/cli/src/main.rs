@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use keyp_cli::mailbox;
-use keyp_core::{receive_file, send_file, ReceiveResult, SendOutcome};
+use keyp_core::{receive_file, send_file, CoreError, ReceiveResult, SendOutcome};
 use keyp_identity::Identity;
 use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
 use keyp_transport::{connect, connect_on, Server};
@@ -57,6 +57,7 @@ enum Command {
     /// Receive a file. By key (`kp_…`) by default, or directly with `--connect`.
     Recv {
         /// The kp_… key or the short code from the sender.
+        #[arg(conflicts_with = "connect")]
         ticket: Option<String>,
         /// Dev/LAN mode: connect to this sender address directly.
         #[arg(long)]
@@ -93,13 +94,13 @@ impl CliError {
     fn report(&self) {
         let msg = match self {
             CliError::Usage(m) => format!("usage: {m}"),
-            CliError::Network(e) => format!("network error: {e:#}"),
+            CliError::Network(e) => format!("network error: {}", display_safe(&format!("{e:#}"))),
             CliError::Verification => {
                 "integrity check failed: the received file did not match its hash".to_string()
             }
             CliError::Declined => "the receiver declined the transfer".to_string(),
             CliError::NotFound => "key not found or expired; ask the sender to re-send".to_string(),
-            CliError::Other(e) => format!("error: {e:#}"),
+            CliError::Other(e) => format!("error: {}", display_safe(&format!("{e:#}"))),
         };
         eprintln!("{msg}");
     }
@@ -108,6 +109,19 @@ impl CliError {
 impl From<anyhow::Error> for CliError {
     fn from(e: anyhow::Error) -> Self {
         CliError::Other(e)
+    }
+}
+
+impl From<CoreError> for CliError {
+    fn from(e: CoreError) -> Self {
+        match e {
+            // A failure once bytes are flowing is, to a calling script, a network failure.
+            CoreError::Io(_) | CoreError::Protocol(_) | CoreError::IncompatibleVersion(_) => {
+                CliError::Network(anyhow::Error::new(e))
+            }
+            CoreError::PeerReported(_) => CliError::Other(anyhow::Error::new(e)),
+            CoreError::DestinationExists(_) => CliError::Usage(e.to_string()),
+        }
     }
 }
 
@@ -242,9 +256,10 @@ async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
     println!("key: {ticket}");
     println!("waiting for the receiver — keep this running until the transfer completes...");
 
-    serve_one_transfer(&server, magic.clone(), &path).await?;
+    // Run the transfer, then ALWAYS unpublish (single-use) regardless of how it ended, so the
+    // key can't be resolved again while it points at a finished/closed session (B20).
+    let outcome = serve_one_transfer(&server, magic.clone(), &path).await;
 
-    // Single-use: best-effort unpublish so the key cannot be resolved again.
     let sig = identity.sign(&unpublish_signing_bytes(
         &identity.id_fingerprint(),
         &session_id,
@@ -258,7 +273,8 @@ async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
         },
     )
     .await;
-    Ok(())
+
+    outcome
 }
 
 /// Accept one connection on `server` and send `path` over it with a progress bar + path watcher.
@@ -544,13 +560,18 @@ async fn receive_and_report(
             return Err(CliError::Declined);
         }
         ReceiveResult::Completed { offer, path } => {
-            println!("received {} ({} bytes) [verified]", offer.name, offer.size);
+            println!(
+                "received {} ({} bytes) [verified]",
+                display_safe(&offer.name),
+                offer.size
+            );
             println!("saved to {}", path.display());
         }
         ReceiveResult::HashMismatch { offer } => {
             println!(
                 "received {} ({} bytes) [MISMATCH] — discarded",
-                offer.name, offer.size
+                display_safe(&offer.name),
+                offer.size
             );
             return Err(CliError::Verification);
         }
@@ -558,8 +579,18 @@ async fn receive_and_report(
     Ok(())
 }
 
+/// Strip control characters from a peer-controlled string before printing it, so a crafted
+/// filename or error message cannot inject ANSI escapes into the user's terminal (CP-11).
+fn display_safe(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn accept_offer(offer: &FileEntry, yes: bool) -> bool {
-    println!("incoming file: {} ({} bytes)", offer.name, offer.size);
+    println!(
+        "incoming file: {} ({} bytes)",
+        display_safe(&offer.name),
+        offer.size
+    );
     if yes {
         return true;
     }

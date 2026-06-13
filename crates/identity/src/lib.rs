@@ -65,16 +65,52 @@ impl Identity {
             .expect("ed25519 SPKI ends with a 32-byte key")
     }
 
-    /// Persist the private key as PKCS#8 PEM at `path`.
+    /// Persist the private key as PKCS#8 PEM at `path`. On Unix the file is created 0600 so the
+    /// long-term identity key is not readable by other local users.
     pub fn save(&self, path: &Path) -> Result<()> {
-        std::fs::write(path, self.key_pair.serialize_pem())?;
+        let pem = self.key_pair.serialize_pem();
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)?;
+            f.write_all(pem.as_bytes())?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, pem)?;
+        }
         Ok(())
     }
 
-    /// Load an identity previously written with [`Identity::save`].
+    /// Load an identity previously written with [`Identity::save`]. Rejects a non-Ed25519 key, and
+    /// on Unix warns (to stderr) if the key file is readable by group or others.
     pub fn load(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mode = meta.permissions().mode();
+                if mode & 0o077 != 0 {
+                    eprintln!(
+                        "warning: identity key {} is readable by other users (mode {:o}); \
+                         consider `chmod 600`",
+                        path.display(),
+                        mode & 0o777
+                    );
+                }
+            }
+        }
         let pem = std::fs::read_to_string(path)?;
         let key_pair = KeyPair::from_pem(&pem)?;
+        if !key_pair.is_compatible(&rcgen::PKCS_ED25519) {
+            anyhow::bail!("identity key is not Ed25519 (keyp keys must be Ed25519)");
+        }
         Ok(Self { key_pair })
     }
 
@@ -92,6 +128,16 @@ impl Identity {
         let params = rcgen::CertificateParams::new(vec!["keyp".to_string()])?;
         let cert = params.self_signed(&self.key_pair)?;
         Ok((cert.der().to_vec(), self.key_pair.serialize_der()))
+    }
+}
+
+// Manual Debug so a stray `{:?}`/`dbg!`/log never prints the private key (rcgen's KeyPair Debug
+// includes the serialized DER private key).
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("fingerprint", &self.fingerprint())
+            .finish()
     }
 }
 
@@ -157,6 +203,46 @@ mod tests {
         assert!(!verify_signature(&id.verifying_key(), b"tampered", &sig));
         let other = Identity::generate().unwrap();
         assert!(!verify_signature(&other.verifying_key(), b"original", &sig));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_key_is_not_group_or_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id.pem");
+        Identity::generate().unwrap().save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "group/world bits must be clear (mode {mode:o})"
+        );
+    }
+
+    #[test]
+    fn load_rejects_a_non_ed25519_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ecdsa.pem");
+        // An ECDSA P-256 key PEM — valid PKCS#8, wrong algorithm for keyp.
+        let ecdsa = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        std::fs::write(&path, ecdsa.serialize_pem()).unwrap();
+        let err = Identity::load(&path).unwrap_err().to_string();
+        assert!(err.to_lowercase().contains("ed25519"), "got: {err}");
+    }
+
+    #[test]
+    fn debug_does_not_leak_the_private_key() {
+        let id = Identity::generate().unwrap();
+        let dbg = format!("{id:?}");
+        assert!(
+            dbg.contains("fingerprint"),
+            "Debug should show the fingerprint: {dbg}"
+        );
+        assert!(
+            !dbg.contains("serialized_der") && !dbg.to_lowercase().contains("keypair"),
+            "Debug must not expose key material: {dbg}"
+        );
     }
 
     #[test]

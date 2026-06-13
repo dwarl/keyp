@@ -11,6 +11,7 @@ keyp-wire = { path = "../wire" }
 tokio = { workspace = true, features = ["io-util", "fs"] }
 blake3.workspace = true
 anyhow.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "fs"] }
