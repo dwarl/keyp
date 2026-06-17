@@ -16,9 +16,11 @@ path = "src/lib.rs"
 
 [dependencies]
 keyp-wire = { path = "../wire" }
+keyp-observability = { path = "../observability" }
 anyhow.workspace = true
 getrandom.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

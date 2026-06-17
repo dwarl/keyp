@@ -33,8 +33,8 @@ pub async fn run(server: Server) -> Result<()> {
         tokio::spawn(async move {
             match tokio::time::timeout(SERVE_TIMEOUT, serve(conn, directory, mailbox)).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("discovery connection error: {e}"),
-                Err(_) => eprintln!("discovery connection timed out"),
+                Ok(Err(e)) => tracing::warn!(error = %e, "discovery connection error"),
+                Err(_) => tracing::debug!("discovery connection timed out"),
             }
         });
     }

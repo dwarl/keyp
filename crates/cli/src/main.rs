@@ -13,9 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use keyp_cli::identity_store::load_or_generate;
 use keyp_cli::mailbox;
 use keyp_core::{receive_file, send_file, CoreError, ReceiveResult, SendOutcome};
-use keyp_identity::Identity;
 use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
 use keyp_transport::{connect, connect_on, Server};
 use keyp_wire::discovery::{
@@ -67,6 +67,8 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Check env + connectivity to the relay and discovery servers.
+    Doctor,
 }
 
 /// A CLI failure with a category that maps to a process exit code.
@@ -127,6 +129,7 @@ impl From<CoreError> for CliError {
 
 #[tokio::main]
 async fn main() {
+    keyp_observability::init(keyp_observability::Profile::Client);
     let result = match Cli::parse().command {
         Command::Keygen => keygen().map_err(CliError::from),
         Command::Send { path, listen, code } => match (listen, code) {
@@ -152,6 +155,7 @@ async fn main() {
                 "provide a kp_ key, or use --connect <addr> for direct mode".to_string(),
             )),
         },
+        Command::Doctor => run_doctor().await,
     };
     if let Err(e) = result {
         e.report();
@@ -164,6 +168,19 @@ fn keygen() -> Result<()> {
     println!("identity ready");
     println!("fingerprint: {}", identity.fingerprint());
     Ok(())
+}
+
+async fn run_doctor() -> std::result::Result<(), CliError> {
+    let report = keyp_cli::doctor::run().await;
+    report.print();
+    if report.failed() {
+        // Map "something is unreachable/misconfigured" onto the existing network exit code.
+        Err(CliError::Network(anyhow::anyhow!(
+            "doctor reported failures"
+        )))
+    } else {
+        Ok(())
+    }
 }
 
 // ---- progress bar helpers ----------------------------------------------------------------------
@@ -619,25 +636,6 @@ async fn resolve(url: &str) -> Result<SocketAddr> {
         .with_context(|| format!("resolving {host_port}"))?
         .next()
         .with_context(|| format!("no address for {host_port}"))
-}
-
-fn load_or_generate() -> Result<Identity> {
-    let path = identity_path()?;
-    if path.exists() {
-        return Identity::load(&path);
-    }
-    let identity = Identity::generate()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    identity.save(&path)?;
-    Ok(identity)
-}
-
-fn identity_path() -> Result<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "keyp")
-        .context("could not determine a config directory")?;
-    Ok(dirs.config_dir().join("identity.pem"))
 }
 
 #[cfg(test)]

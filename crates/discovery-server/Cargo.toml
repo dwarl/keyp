@@ -18,9 +18,11 @@ path = "src/lib.rs"
 keyp-wire = { path = "../wire" }
 keyp-identity = { path = "../identity" }
 keyp-transport = { path = "../transport" }
+keyp-observability = { path = "../observability" }
 anyhow.workspace = true
 tokio.workspace = true
 getrandom.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

@@ -38,7 +38,7 @@ pub async fn run(socket: UdpSocket) -> Result<()> {
                         }
                     }
                     Err(e) => {
-                        eprintln!("relay recv_from failed: {e}");
+                        tracing::warn!(error = %e, "relay recv_from failed");
                         consecutive_errors += 1;
                         if consecutive_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
                             return Err(anyhow::anyhow!("relay socket failing persistently: {e}"));

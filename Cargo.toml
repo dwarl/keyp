@@ -46,6 +46,9 @@ spake2 = "0.4"
 ring = "0.17"
 # Wipe PAKE shared-secret and derived-key bytes from memory on drop.
 zeroize = "1"
+# Structured logging facade + subscriber (env-filter driven; see crates/observability).
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

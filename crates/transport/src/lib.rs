@@ -75,7 +75,7 @@ impl Server {
                         _endpoint: None,
                     })
                 }
-                Err(e) => eprintln!("incoming connection failed: {e}"),
+                Err(e) => tracing::warn!(error = %e, "incoming connection failed"),
             }
         }
     }

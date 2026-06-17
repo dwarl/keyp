@@ -22,6 +22,7 @@ keyp-core = { path = "../core" }
 keyp-wire = { path = "../wire" }
 keyp-magicsock = { path = "../magicsock" }
 keyp-pake = { path = "../pake" }
+keyp-observability = { path = "../observability" }
 blake3.workspace = true
 clap.workspace = true
 directories.workspace = true

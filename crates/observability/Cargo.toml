@@ -1,0 +1,14 @@
+[package]
+name = "keyp-observability"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared tracing-subscriber initialization for the keyp binaries."
+
+[dependencies]
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
