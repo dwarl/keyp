@@ -27,6 +27,44 @@ Under active development, built in stages:
   speakable single-use codes (`7-guitar-revenge`) secured by SPAKE2; the mailbox rendezvous lives
   in the discovery server.
 
+## Install
+
+### Prebuilt binary
+
+Download the archive for your platform from the
+[Releases page](https://github.com/dwarl/keyp/releases), verify its checksum, and extract it:
+
+| OS | Arch | Archive |
+|----|------|---------|
+| Linux | x86_64 | `keyp-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| macOS | Apple Silicon | `keyp-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS | Intel | `keyp-<version>-x86_64-apple-darwin.tar.gz` |
+| Windows | x86_64 | `keyp-<version>-x86_64-pc-windows-msvc.zip` |
+
+```sh
+# verify (each archive ships a matching .sha256)
+shasum -a 256 -c <archive>.sha256   # or: sha256sum -c
+tar xzf keyp-<version>-<target>.tar.gz
+# move the `keyp` binary onto your PATH; on Unix it is already executable
+```
+
+The Linux build is statically linked (musl), so it runs on any modern distribution.
+
+### From source
+
+```sh
+cargo build --release -p keyp     # → target/release/keyp
+# or install onto your PATH:
+cargo install --path crates/cli
+```
+
+### Configuring endpoints
+
+`keyp` needs a relay and a discovery server. Set them via environment variables
+(`KEYP_RELAY_URL`, `KEYP_DISCOVERY_URL`) or a `config.toml` (env wins over the file). Run
+`keyp config show` to see the effective values and their source, and `keyp doctor` to check
+connectivity. See [`deploy/README.md`](deploy/README.md) to run your own servers.
+
 ## Workspace layout
 
 | Crate | Responsibility |

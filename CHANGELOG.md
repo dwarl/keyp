@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to keyp are documented here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project aims to follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-06-17
+
+First tagged release: a working secure 1:1 peer-to-peer file transfer CLI.
+
+### Added
+- **Transfer by key, without an IP.** `keyp send <path>` prints a `kp_…` key; `keyp recv <key>`
+  receives the file. End-to-end encrypted over QUIC; integrity verified incrementally with BLAKE3.
+- **Connect by short code (SPAKE2 PAKE).** `keyp send --code` hands out a speakable code like
+  `7-guitar-revenge`; `keyp recv <code>` authenticates the sender via a PAKE over a discovery
+  mailbox, defeating an active malicious server.
+- **Own discovery + relay servers** and a custom UDP layer under QUIC (magicsock): relay routing,
+  ICE-like NAT hole punching with a transparent relay→direct upgrade, and relay fallback for
+  symmetric NATs.
+- **Progress + exit codes.** A byte/speed/ETA progress bar; typed process exit codes
+  (usage 2, network 3, verification 4, declined 5, not-found 6).
+- **Logging + doctor.** `tracing`-based logging (silent on the client unless `KEYP_LOG`/`RUST_LOG`
+  is set); `keyp doctor` checks env/connectivity and server wire-version compatibility.
+- **Config + trust.** A `config.toml` for the relay/discovery endpoints (env overrides file); a
+  receiver-side trust store (contacts with TOFU memory + a `strict` mode); `keyp trust …` and
+  `keyp config show`.
+
+### Security
+- Post-review hardening campaign (F1–F5): wire protocol versioning, mailbox/relay capability tokens,
+  directed AEAD keys, server availability under hostile handshakes, bounded reads, atomic verified
+  receive, private-key file permissions, and sanitized terminal output.
+
+[Unreleased]: https://github.com/dwarl/keyp/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dwarl/keyp/releases/tag/v0.1.0
