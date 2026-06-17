@@ -3,14 +3,12 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use keyp_identity::Identity;
 
 /// The per-OS path of this machine's identity key (`<config>/keyp/identity.pem`).
 pub fn identity_path() -> Result<PathBuf> {
-    let dirs = directories::ProjectDirs::from("", "", "keyp")
-        .context("could not determine a config directory")?;
-    Ok(dirs.config_dir().join("identity.pem"))
+    Ok(crate::paths::config_dir()?.join("identity.pem"))
 }
 
 /// Load the stored identity, creating (and persisting) one on first use.

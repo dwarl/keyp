@@ -66,9 +66,38 @@ enum Command {
         out: PathBuf,
         #[arg(long)]
         yes: bool,
+        /// Refuse senders not already in your trust store (overrides config trust_mode).
+        #[arg(long)]
+        strict: bool,
     },
     /// Check env + connectivity to the relay and discovery servers.
     Doctor,
+    /// Manage the trusted-senders contacts book.
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
+    /// Show effective configuration and its sources.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum TrustAction {
+    /// List trusted contacts.
+    List,
+    /// Add or name a contact: `keyp trust add <name> <fingerprint>`.
+    Add { name: String, fingerprint: String },
+    /// Remove a contact by name or fingerprint.
+    Remove { key: String },
+}
+
+#[derive(clap::Subcommand)]
+enum ConfigAction {
+    /// Show effective config (endpoints + sources + trust mode + path).
+    Show,
 }
 
 /// A CLI failure with a category that maps to a process exit code.
@@ -142,13 +171,14 @@ async fn main() {
             connect,
             out,
             yes,
+            strict,
         } => match (connect, ticket) {
             (Some(addr), _) => recv_direct(addr, out, yes).await,
             (None, Some(input)) => {
                 if input.starts_with("kp_") {
-                    recv_by_key(input, out, yes).await
+                    recv_by_key(input, out, yes, strict).await
                 } else {
-                    recv_by_code(input, out, yes).await
+                    recv_by_code(input, out, yes, strict).await
                 }
             }
             (None, None) => Err(CliError::Usage(
@@ -156,6 +186,8 @@ async fn main() {
             )),
         },
         Command::Doctor => run_doctor().await,
+        Command::Trust { action } => run_trust(action),
+        Command::Config { action } => run_config(action),
     };
     if let Err(e) = result {
         e.report();
@@ -180,6 +212,81 @@ async fn run_doctor() -> std::result::Result<(), CliError> {
         )))
     } else {
         Ok(())
+    }
+}
+
+// ---- trust + config subcommands ----------------------------------------------------------------
+
+fn run_trust(action: TrustAction) -> std::result::Result<(), CliError> {
+    let dir = keyp_cli::paths::config_dir().map_err(CliError::Other)?;
+    let mut store = keyp_cli::trust::TrustStore::load(&dir).map_err(CliError::Other)?;
+    match action {
+        TrustAction::List => {
+            if store.list().is_empty() {
+                println!("no trusted contacts yet");
+            }
+            for c in store.list() {
+                let name = c.name.as_deref().unwrap_or("(unnamed)");
+                println!(
+                    "{}  {}  first_seen={}",
+                    keyp_cli::trust::hex(&c.fingerprint),
+                    display_safe(name),
+                    c.first_seen
+                );
+            }
+        }
+        TrustAction::Add { name, fingerprint } => {
+            let fp = keyp_cli::trust::parse_fingerprint(&fingerprint)
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            store
+                .add(&name, fp, now_unix().map_err(CliError::Other)?)
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            store.save(&dir).map_err(CliError::Other)?;
+            println!(
+                "added {} -> {}",
+                display_safe(&name),
+                keyp_cli::trust::hex(&fp)
+            );
+        }
+        TrustAction::Remove { key } => {
+            let removed = store
+                .remove(&key)
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            store.save(&dir).map_err(CliError::Other)?;
+            println!("{}", if removed { "removed" } else { "not found" });
+        }
+    }
+    Ok(())
+}
+
+fn run_config(action: ConfigAction) -> std::result::Result<(), CliError> {
+    let ConfigAction::Show = action;
+    let dir = keyp_cli::paths::config_dir().map_err(CliError::Other)?;
+    let path = dir.join("config.toml");
+    let config = keyp_cli::config::Config::load(&dir).map_err(CliError::Other)?;
+    println!(
+        "config file: {} ({})",
+        path.display(),
+        if path.exists() { "exists" } else { "absent" }
+    );
+    print_endpoint("relay_url", "KEYP_RELAY_URL", config.relay_url.as_deref());
+    print_endpoint(
+        "discovery_url",
+        "KEYP_DISCOVERY_URL",
+        config.discovery_url.as_deref(),
+    );
+    println!("trust_mode:    {:?}", config.trust_mode);
+    Ok(())
+}
+
+/// Print an endpoint line tagging where the effective value came from.
+fn print_endpoint(field: &str, env_name: &str, config_value: Option<&str>) {
+    match std::env::var(env_name).ok().filter(|s| !s.is_empty()) {
+        Some(v) => println!("{field}: {} (from env {env_name})", display_safe(&v)),
+        None => match config_value {
+            Some(v) => println!("{field}: {} (from config.toml)", display_safe(v)),
+            None => println!("{field}: (unset)"),
+        },
     }
 }
 
@@ -223,10 +330,17 @@ fn spawn_path_watcher(magic: Arc<MagicSocket>, bar: BarSlot) -> tokio::task::Joi
 
 async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
     let identity = load_or_generate()?;
-    let relay_url = env_var("KEYP_RELAY_URL")?;
-    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?)
-        .await
-        .map_err(CliError::Network)?;
+    let config = load_config()?;
+    let relay_url = config
+        .relay_url()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    let discovery_addr = resolve(
+        &config
+            .discovery_url()
+            .map_err(|e| CliError::Usage(e.to_string()))?,
+    )
+    .await
+    .map_err(CliError::Network)?;
     let relay_addr = resolve(&relay_url).await.map_err(CliError::Network)?;
 
     let mut session_id = [0u8; 16];
@@ -332,10 +446,17 @@ async fn serve_one_transfer(
 /// Nothing is published to discovery — the receiver gets everything via the mailbox.
 async fn send_by_code(path: PathBuf) -> std::result::Result<(), CliError> {
     let identity = load_or_generate()?;
-    let relay_url = env_var("KEYP_RELAY_URL")?;
-    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?)
-        .await
-        .map_err(CliError::Network)?;
+    let config = load_config()?;
+    let relay_url = config
+        .relay_url()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    let discovery_addr = resolve(
+        &config
+            .discovery_url()
+            .map_err(|e| CliError::Usage(e.to_string()))?,
+    )
+    .await
+    .map_err(CliError::Network)?;
     let relay_addr = resolve(&relay_url).await.map_err(CliError::Network)?;
 
     let mut session_id = [0u8; 16];
@@ -371,13 +492,19 @@ async fn recv_by_key(
     ticket_str: String,
     out: PathBuf,
     yes: bool,
+    strict: bool,
 ) -> std::result::Result<(), CliError> {
     let ticket = Ticket::decode(&ticket_str)
         .context("invalid key")
         .map_err(CliError::Other)?;
-    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?)
-        .await
-        .map_err(CliError::Network)?;
+    let config = load_config()?;
+    let discovery_addr = resolve(
+        &config
+            .discovery_url()
+            .map_err(|e| CliError::Usage(e.to_string()))?,
+    )
+    .await
+    .map_err(CliError::Network)?;
 
     let signed = match discovery_request(
         discovery_addr,
@@ -398,12 +525,15 @@ async fn recv_by_key(
         }
     };
 
+    let (sender_label, record_fp) = trust_gate(ticket.id_fingerprint, strict, &config)?;
     relay_receive(
         &signed.record.relay_addr,
         ticket.session_id,
         ticket.id_fingerprint,
         out,
         yes,
+        sender_label,
+        record_fp,
     )
     .await
 }
@@ -414,13 +544,19 @@ async fn recv_by_code(
     code_str: String,
     out: PathBuf,
     yes: bool,
+    strict: bool,
 ) -> std::result::Result<(), CliError> {
     let code = keyp_pake::Code::parse(&code_str).map_err(|_| {
         CliError::Usage("not a kp_ key or a short code (<number>-word-word)".to_string())
     })?;
-    let discovery_addr = resolve(&env_var("KEYP_DISCOVERY_URL")?)
-        .await
-        .map_err(CliError::Network)?;
+    let config = load_config()?;
+    let discovery_addr = resolve(
+        &config
+            .discovery_url()
+            .map_err(|e| CliError::Usage(e.to_string()))?,
+    )
+    .await
+    .map_err(CliError::Network)?;
 
     let info = match mailbox::receiver_handshake(discovery_addr, &code).await {
         Ok(info) => info,
@@ -431,12 +567,15 @@ async fn recv_by_code(
     };
     println!("code accepted; sender authenticated");
 
+    let (sender_label, record_fp) = trust_gate(info.id_fingerprint, strict, &config)?;
     relay_receive(
         &info.relay_addr,
         info.session_id,
         info.id_fingerprint,
         out,
         yes,
+        sender_label,
+        record_fp,
     )
     .await
 }
@@ -449,6 +588,8 @@ async fn relay_receive(
     id_fingerprint: [u8; 32],
     out: PathBuf,
     yes: bool,
+    sender_label: String,
+    record_fp: Option<(PathBuf, [u8; 32])>,
 ) -> std::result::Result<(), CliError> {
     let relay_addr = resolve(relay_addr_url).await.map_err(CliError::Network)?;
     let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::B)
@@ -463,7 +604,8 @@ async fn relay_receive(
     let bar: BarSlot = Arc::new(StdMutex::new(None));
     let watcher = spawn_path_watcher(magic.clone(), bar.clone());
     let (mut tx, mut rx) = connection.open_bi().await.map_err(CliError::Network)?;
-    let result = receive_and_report(&mut tx, &mut rx, &out, yes, bar).await;
+    let result =
+        receive_and_report(&mut tx, &mut rx, &out, yes, bar, sender_label, record_fp).await;
     watcher.abort();
     if result.is_ok() {
         // Wait for the sender's graceful close so our `Complete` ack is delivered first (B10).
@@ -530,8 +672,16 @@ async fn recv_direct(
         None => println!("warning: sender presented no certificate"),
     }
     let (mut tx, mut rx) = connection.open_bi().await.map_err(CliError::Network)?;
-    let result =
-        receive_and_report(&mut tx, &mut rx, &out, yes, Arc::new(StdMutex::new(None))).await;
+    let result = receive_and_report(
+        &mut tx,
+        &mut rx,
+        &out,
+        yes,
+        Arc::new(StdMutex::new(None)),
+        "direct connection".to_string(),
+        None,
+    )
+    .await;
     if result.is_ok() {
         // Wait for the sender's graceful close so our `Complete` ack is delivered first (B10).
         let _ = tokio::time::timeout(SHUTDOWN_GRACE, connection.closed()).await;
@@ -551,12 +701,19 @@ async fn receive_and_report(
     out: &std::path::Path,
     yes: bool,
     bar: BarSlot,
+    sender_label: String,
+    record_fp: Option<(PathBuf, [u8; 32])>,
 ) -> std::result::Result<(), CliError> {
     let bar_d = bar.clone();
     let decide = |offer: &FileEntry| {
-        let accepted = accept_offer(offer, yes);
+        let accepted = accept_offer(offer, yes, &sender_label);
         if accepted {
             *bar_d.lock().unwrap() = Some(progress_bar(offer.size));
+            if let Some((dir, fp)) = &record_fp {
+                if let Err(e) = remember_sender(dir, fp) {
+                    eprintln!("warning: could not update trust store: {e:#}");
+                }
+            }
         }
         accepted
     };
@@ -602,11 +759,12 @@ fn display_safe(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
-fn accept_offer(offer: &FileEntry, yes: bool) -> bool {
+fn accept_offer(offer: &FileEntry, yes: bool, sender_label: &str) -> bool {
     println!(
-        "incoming file: {} ({} bytes)",
+        "incoming file: {} ({} bytes) — {}",
         display_safe(&offer.name),
-        offer.size
+        offer.size,
+        display_safe(sender_label)
     );
     if yes {
         return true;
@@ -620,8 +778,46 @@ fn accept_offer(offer: &FileEntry, yes: bool) -> bool {
     matches!(line.trim(), "y" | "Y" | "yes")
 }
 
-fn env_var(name: &str) -> std::result::Result<String, CliError> {
-    std::env::var(name).map_err(|_| CliError::Usage(format!("{name} is not set")))
+/// Load config from the standard dir, mapping IO/parse errors to a usage error.
+fn load_config() -> std::result::Result<keyp_cli::config::Config, CliError> {
+    let dir = keyp_cli::paths::config_dir().map_err(CliError::Other)?;
+    keyp_cli::config::Config::load(&dir).map_err(|e| CliError::Usage(format!("{e:#}")))
+}
+
+/// Evaluate the trust gate for a sender fingerprint. Returns the prompt label and, when this is a
+/// new sender under TOFU, the (dir, fingerprint) to record on accept. Strict + unknown → Declined.
+#[allow(clippy::type_complexity)]
+fn trust_gate(
+    fp: [u8; 32],
+    strict: bool,
+    config: &keyp_cli::config::Config,
+) -> std::result::Result<(String, Option<(PathBuf, [u8; 32])>), CliError> {
+    let dir = keyp_cli::paths::config_dir().map_err(CliError::Other)?;
+    let store = keyp_cli::trust::TrustStore::load(&dir).map_err(CliError::Other)?;
+    let mode = if strict {
+        keyp_cli::config::TrustMode::Strict
+    } else {
+        config.trust_mode
+    };
+    match keyp_cli::trust::gate(&store, &fp, mode) {
+        keyp_cli::trust::Gate::Refuse { reason } => {
+            println!("{reason}");
+            Err(CliError::Declined)
+        }
+        keyp_cli::trust::Gate::Proceed { label, record } => {
+            Ok((label, if record { Some((dir, fp)) } else { None }))
+        }
+    }
+}
+
+/// Record a first-seen sender in the trust store (TOFU). Best-effort: a write failure must NOT fail
+/// a verified transfer.
+fn remember_sender(dir: &std::path::Path, fp: &[u8; 32]) -> anyhow::Result<()> {
+    let mut store = keyp_cli::trust::TrustStore::load(dir)?;
+    if store.record_tofu(*fp, now_unix()?) {
+        store.save(dir)?;
+    }
+    Ok(())
 }
 
 fn now_unix() -> Result<u64> {

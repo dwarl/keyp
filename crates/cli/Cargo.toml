@@ -25,12 +25,18 @@ keyp-pake = { path = "../pake" }
 keyp-observability = { path = "../observability" }
 blake3.workspace = true
 clap.workspace = true
+data-encoding.workspace = true
 directories.workspace = true
 anyhow.workspace = true
 getrandom.workspace = true
 indicatif.workspace = true
 quinn.workspace = true
+serde.workspace = true
+toml.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
