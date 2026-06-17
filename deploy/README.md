@@ -1,4 +1,4 @@
-# Deploying the keyp servers (S2)
+# Deploying the keyp servers
 
 keyp needs two small, stateless servers so peers can connect **by key, without an IP**:
 
@@ -8,16 +8,30 @@ keyp needs two small, stateless servers so peers can connect **by key, without a
   (identity, session) to the relay it is reachable through. Records are signed by the sender's
   Ed25519 key, so the directory cannot forge or tamper with them.
 
-Trust model (S2): the servers are **honest-but-curious** — they cannot forge a sender's identity
-(the receiver pins it from the key) nor read passively (traffic is end-to-end QUIC-encrypted), and a
-*passive* server only observes metadata. They are **not** a confidentiality boundary against an
-*active* server: S2 does not authenticate the receiver, so the sender serves the file to whoever
-first completes the QUIC handshake on the session. Since discovery learns the (identity, session,
-relay) at publish — and the relay sees the session id on every frame — an active malicious server
-can connect as the receiver and intercept the file. Closing that gap (receiver authentication / a
-PAKE-derived session) is S5. See the design doc for the full threat model.
+Trust model: the servers are **honest-but-curious** — they cannot forge a sender's identity (the
+receiver pins it from the key/code) nor read traffic (it is end-to-end QUIC-encrypted); a passive
+server only observes metadata.
+
+- **By short code (`keyp recv <code>`, S5):** the receiver IS authenticated — a SPAKE2 PAKE over the
+  discovery mailbox means only the party that knows the code learns the session, so an *active*
+  malicious server can no longer intercept the transfer.
+- **By long key (`keyp recv kp_…`, S2):** the `kp_` ticket itself is the secret; an active server
+  that learns it before the legitimate receiver could still race to intercept. Treat the key as a
+  one-time secret. (This is the inherent by-key caveat; the by-code path closes it.)
+
+Hardening since S2 (fix campaign F1–F5): a failed/hostile handshake no longer kills a server (B7),
+the relay and reader survive transient socket errors (B23), discovery bounds half-open requests
+(B24), relay slots are protected by per-registration **capability tokens** so an observer who
+learns a session id cannot steal the slot (B22), and ICE reacts only to signaled candidates (B11).
 
 Both speak QUIC, so the ports are **UDP**, not TCP.
+
+> **Upgrading / redeploy — BREAKING.** The campaign shipped two incompatible wire changes:
+> discovery endpoint framing **v2** (a `[tag, version]` prefix) and relay protocol **v3** (slot
+> tokens). Old and new binaries cannot talk to each other, so **rebuild and redeploy both servers,
+> and rebuild the client**, together. There is no rolling-upgrade path; a brief outage while you
+> restart both services is expected (the directory is in-memory, so nothing is lost — senders
+> republish on the next `keyp send`).
 
 ## Build
 
@@ -48,6 +62,54 @@ docker build -f deploy/Dockerfile -t keyp-servers .
 docker run -d --name keyp-relay     -p 7824:7824/udp keyp-servers keyp-relay
 docker run -d --name keyp-discovery -p 8443:8443/udp keyp-servers keyp-discovery
 ```
+
+## From scratch on a fresh VPS (Docker, step by step)
+
+A first deployment on a new Linux VPS (public IP, Docker installed). The image is a multi-stage
+build, so the servers compile **inside** Docker — you do not cross-compile.
+
+**1. Get the source onto the VPS.** The repo is private, so either rsync the working tree (no
+git auth needed on the box) or clone with a deploy key / PAT:
+
+```sh
+# from your workstation, repo root — option A (rsync):
+rsync -av --exclude target --exclude .git ./ youruser@YOUR_VPS:~/keyp/
+# — or option B (on the VPS, needs a deploy key/PAT):
+git clone git@github.com:dwarl/keyp.git ~/keyp
+```
+
+**2. Build the image (on the VPS):**
+
+```sh
+cd ~/keyp
+docker build -f deploy/Dockerfile -t keyp-servers .
+```
+
+**3. Run both servers** (`--restart unless-stopped` survives reboots; state is in-memory):
+
+```sh
+docker run -d --name keyp-relay     --restart unless-stopped -p 7824:7824/udp keyp-servers keyp-relay
+docker run -d --name keyp-discovery --restart unless-stopped -p 8443:8443/udp keyp-servers keyp-discovery
+```
+
+**4. Open the firewall** (see the Firewall section below) and the cloud security group (inbound
+**UDP** 7824 + 8443).
+
+**5. Verify:**
+
+```sh
+docker logs keyp-relay      # → keyp-relay listening on 0.0.0.0:7824
+docker logs keyp-discovery  # → keyp-discovery listening on 0.0.0.0:8443
+docker ps                   # both Up
+```
+
+**6. Point the clients** at `YOUR_VPS_HOST` (see "Point the clients" below), build the client from
+the current `master` (`cargo build --release -p keyp-cli` → `target/release/keyp`) so it speaks the
+current protocol (discovery framing v2 + relay v3), and run the acceptance test.
+
+**Updating later:** `git pull` / re-rsync → `docker build … -t keyp-servers .` →
+`docker rm -f keyp-relay keyp-discovery` → re-run step 3. (Across the breaking F1/F3 wire changes
+you must rebuild the client too — see the Upgrading note above.)
 
 ## Firewall
 
@@ -87,6 +149,47 @@ keyp recv kp_…  --out ./downloads --yes
 
 The file should transfer and verify (BLAKE3). All traffic flows through the relay, so this works
 behind any NAT, including symmetric. (Direct hole-punched paths are S3.)
+
+## Security & hardening (exposing UDP to the internet)
+
+Both ports are reachable by anyone, so be clear about what is and isn't defended.
+
+**Defended at the application layer** (hardened by the fix campaign, see `docs/decisions/01–05`):
+- Garbage/malformed UDP is dropped (relay frame decode → `Drop`; non-QUIC packets ignored).
+- A hostile or failed QUIC handshake no longer crashes the discovery server (B7); the relay loop
+  and reader survive transient socket errors (B23).
+- Slowloris is bounded: discovery has a 5 s per-request timeout + 30 s idle timeout + stream caps
+  (B24).
+- Application state is capped and TTL-evicted: directory records (per-identity + total caps),
+  mailbox cells (10 000 max, 8 active claims per source IP, 120 s TTL), relay sessions (10 000
+  max, 30 s TTL). So a flood cannot grow memory without bound.
+- Relay slots are protected by per-registration capability tokens (B22) — an observer who learns a
+  session id cannot steal the slot or hijack the path.
+- QUIC's built-in anti-amplification + address validation means these servers are **not** a
+  reflection/amplification vector and blind source-IP spoofing can't establish a connection.
+
+**NOT defended at the application layer — this is the operator's / provider's job:**
+- **Volumetric DDoS** (a flood of junk UDP saturating the link or CPU). No application can stop an
+  L3/L4 flood — rely on your cloud provider's DDoS protection.
+- **Connection/handshake-rate exhaustion.** There is no global cap on concurrent QUIC connections
+  or handshakes/sec on discovery, and no per-IP rate or byte metering on the relay (tracked as
+  RS-3, deferred). A determined attacker reaching the port can burn CPU/bandwidth with
+  valid-looking traffic. Mitigate at the edge:
+  - Cloud DDoS protection / rate limiting (most providers offer a basic tier — enable it).
+  - OS packet rate-limiting per source, e.g. nftables/iptables `hashlimit` on UDP 7824/8443.
+  - Monitoring + alerts on CPU/bandwidth so a flood is noticed.
+- Keep the rest of the box minimal: only 7824 + 8443 open to the world, SSH key-only and locked
+  down. The containers already run unprivileged (`USER nobody`; systemd uses `DynamicUser`).
+
+**What a compromised or attacked server can and cannot reach:**
+- **Cannot** read file contents — all peer↔peer traffic is end-to-end QUIC-encrypted and the relay
+  forwards only opaque encrypted datagrams; the servers never see plaintext.
+- **Cannot** steal client identities — Ed25519 private keys live on the clients, never on the
+  servers (discovery even regenerates its own identity each boot; nothing persists, no database).
+- **Can** affect **availability** (deny service) and observe **metadata** (which session ids talk,
+  when, sizes). For the by-code path, even active interception is defeated by the PAKE; for the
+  by-key path the `kp_` ticket is the secret. So the realistic threat on this address is
+  denial-of-service, not data theft — which is why the hardening above focuses on availability.
 
 ## Notes
 
