@@ -36,7 +36,7 @@ Download the archive for your platform from the
 
 | OS | Arch | Archive |
 |----|------|---------|
-| Linux | x86_64 | `keyp-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux | x86_64 | `keyp-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | macOS | Apple Silicon | `keyp-<version>-aarch64-apple-darwin.tar.gz` |
 | macOS | Intel | `keyp-<version>-x86_64-apple-darwin.tar.gz` |
 | Windows | x86_64 | `keyp-<version>-x86_64-pc-windows-msvc.zip` |
@@ -48,7 +48,8 @@ tar xzf keyp-<version>-<target>.tar.gz
 # move the `keyp` binary onto your PATH; on Unix it is already executable
 ```
 
-The Linux build is statically linked (musl), so it runs on any modern distribution.
+The Linux build links against glibc (built on Ubuntu 22.04), so it runs on any modern glibc
+distribution (Ubuntu, Debian, Fedora, …).
 
 ### From source
 

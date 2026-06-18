@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "keyp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-discovery-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-identity"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-integration-tests"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "keyp",
  "keyp-core",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-magicsock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -805,14 +805,14 @@ dependencies = [
 
 [[package]]
 name = "keyp-observability"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "keyp-pake"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-relay-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-wire"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "data-encoding",

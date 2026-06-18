@@ -210,6 +210,17 @@ fn relay_transport_config() -> Arc<quinn::TransportConfig> {
     mtud.upper_bound(SAFE_OUTER_MTU - RELAY_HEADER);
     let mut config = quinn::TransportConfig::default();
     config.initial_mtu(1200).mtu_discovery_config(Some(mtud));
+
+    // Throughput tuning for the transfer path. The relay only forwards opaque datagrams —
+    // congestion control and flow control run end-to-end between the two peers — so this is a
+    // client-side change that needs no server redeploy. BBR keeps the pipe full on lossy / higher-
+    // RTT paths where the default loss-based controller collapses on every loss; the larger windows
+    // lift the bandwidth-delay-product cap so a single stream can fill a fast link.
+    config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    config.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
+    config.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    config.send_window(16 * 1024 * 1024);
+
     Arc::new(config)
 }
 

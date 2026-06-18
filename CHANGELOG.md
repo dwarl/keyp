@@ -6,6 +6,18 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-06-18
+
+### Fixed
+- **Linux DNS resolution.** The Linux release binary now links against glibc instead of static musl.
+  musl's resolver returned `EAI_AGAIN` when a DNS server answered the AAAA (IPv6) query for an
+  IPv4-only host with `REFUSED`, which broke connecting on some networks.
+
+### Changed
+- **Faster transfers.** The QUIC transfer path now uses BBR congestion control and larger
+  flow-control windows, keeping throughput up on lossy / higher-latency relayed paths (a client-only
+  change — the relay and discovery servers are unaffected).
+
 ## [0.1.0] - 2026-06-17
 
 First tagged release: a working secure 1:1 peer-to-peer file transfer CLI.
@@ -32,5 +44,6 @@ First tagged release: a working secure 1:1 peer-to-peer file transfer CLI.
   directed AEAD keys, server availability under hostile handshakes, bounded reads, atomic verified
   receive, private-key file permissions, and sanitized terminal output.
 
-[Unreleased]: https://github.com/dwarl/keyp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/dwarl/keyp/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/dwarl/keyp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dwarl/keyp/releases/tag/v0.1.0
