@@ -85,11 +85,24 @@ impl Report {
     }
 }
 
-/// Check that an env var is set and non-empty; return its value for downstream checks.
-fn check_env(name: &'static str) -> (Check, Option<String>) {
-    match std::env::var(name) {
-        Ok(v) if !v.is_empty() => (Check::ok(name, v.clone()), Some(v)),
-        _ => (Check::fail(name, format!("{name} is not set")), None),
+/// Resolve an endpoint the way `keyp send`/`recv` do — env var wins, else `config.toml`, else a
+/// failed check. Pure (the env value is passed in) so it is unit-testable; the detail records the
+/// source so the output is self-explanatory.
+fn check_endpoint(
+    label: &'static str,
+    env_name: &str,
+    env_value: Option<String>,
+    config_value: Option<String>,
+) -> (Check, Option<String>) {
+    match env_value.filter(|s| !s.is_empty()) {
+        Some(v) => (Check::ok(label, format!("{v} (env {env_name})")), Some(v)),
+        None => match config_value {
+            Some(v) => (Check::ok(label, format!("{v} (config.toml)")), Some(v)),
+            None => (
+                Check::fail(label, format!("not set ({env_name} or config.toml)")),
+                None,
+            ),
+        },
     }
 }
 
@@ -201,11 +214,28 @@ pub async fn run_with_timeout(timeout: Duration) -> Report {
             .push(Check::fail("identity", format!("{e:#}"))),
     }
 
-    // 2-3. env
-    let (disc_env, disc_url) = check_env("KEYP_DISCOVERY_URL");
-    report.checks.push(disc_env);
-    let (relay_env, relay_url) = check_env("KEYP_RELAY_URL");
-    report.checks.push(relay_env);
+    // 2-3. endpoints (env wins over config.toml, matching `keyp send`/`recv`)
+    let config = match crate::paths::config_dir().and_then(|d| crate::config::Config::load(&d)) {
+        Ok(c) => c,
+        Err(e) => {
+            report.checks.push(Check::fail("config", format!("{e:#}")));
+            crate::config::Config::default()
+        }
+    };
+    let (disc_check, disc_url) = check_endpoint(
+        "discovery endpoint",
+        "KEYP_DISCOVERY_URL",
+        std::env::var("KEYP_DISCOVERY_URL").ok(),
+        config.discovery_url,
+    );
+    report.checks.push(disc_check);
+    let (relay_check, relay_url) = check_endpoint(
+        "relay endpoint",
+        "KEYP_RELAY_URL",
+        std::env::var("KEYP_RELAY_URL").ok(),
+        config.relay_url,
+    );
+    report.checks.push(relay_check);
 
     // 4 + 6. discovery: DNS then live probe
     let disc_addr = resolve_step(&mut report, "discovery", disc_url.as_deref()).await;
@@ -291,6 +321,35 @@ mod tests {
         let mut r = Report::default();
         r.checks.push(Check::skip("b", "env not set"));
         assert!(!r.failed());
+    }
+
+    #[test]
+    fn check_endpoint_env_wins_over_config() {
+        let (c, v) = check_endpoint("ep", "X", Some("e".into()), Some("c".into()));
+        assert_eq!(c.status, Status::Ok);
+        assert!(c.detail.contains("env X"));
+        assert_eq!(v.as_deref(), Some("e"));
+    }
+
+    #[test]
+    fn check_endpoint_falls_back_to_config() {
+        let (c, v) = check_endpoint("ep", "X", None, Some("c".into()));
+        assert_eq!(c.status, Status::Ok);
+        assert!(c.detail.contains("config.toml"));
+        assert_eq!(v.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn check_endpoint_empty_env_falls_back_to_config() {
+        let (_, v) = check_endpoint("ep", "X", Some(String::new()), Some("c".into()));
+        assert_eq!(v.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn check_endpoint_neither_fails() {
+        let (c, v) = check_endpoint("ep", "X", None, None);
+        assert!(matches!(c.status, Status::Fail(_)));
+        assert!(v.is_none());
     }
 
     #[tokio::test]

@@ -6,6 +6,14 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-06-18
+
+### Fixed
+- **`keyp doctor` now reads `config.toml`.** Previously it only looked at the `KEYP_*` environment
+  variables, so after configuring endpoints in `config.toml` it reported them as "not set" while
+  `send`/`recv` worked. It now resolves endpoints the same way (env wins over file) and shows the
+  source of each value.
+
 ## [0.1.1] - 2026-06-18
 
 ### Fixed
@@ -44,6 +52,7 @@ First tagged release: a working secure 1:1 peer-to-peer file transfer CLI.
   directed AEAD keys, server availability under hostile handshakes, bounded reads, atomic verified
   receive, private-key file permissions, and sanitized terminal output.
 
-[Unreleased]: https://github.com/dwarl/keyp/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/dwarl/keyp/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/dwarl/keyp/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/dwarl/keyp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dwarl/keyp/releases/tag/v0.1.0
