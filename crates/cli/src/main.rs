@@ -15,7 +15,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use keyp_cli::identity_store::load_or_generate;
 use keyp_cli::mailbox;
-use keyp_core::{receive_file, send_file, CoreError, ReceiveResult, SendOutcome};
+use keyp_core::{
+    prepare, receive_files, send_files, CoreError, Offer, ReceiveResult, SendOutcome, Source,
+};
 use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
 use keyp_transport::{connect, connect_on, Server};
 use keyp_wire::discovery::{
@@ -25,11 +27,12 @@ use keyp_wire::discovery::{
 use keyp_wire::mailbox::ConnectInfo;
 use keyp_wire::relay::Role;
 use keyp_wire::ticket::{Ticket, TICKET_VERSION};
-use keyp_wire::FileEntry;
 
 /// How long a published record stays valid (seconds); within the discovery server's max TTL.
 const RECORD_TTL_SECS: u64 = 300;
 const DISCOVERY_LIMIT: usize = 64 * 1024;
+/// How many entries of a multi-file offer or result are listed before summarising.
+const LISTED: usize = 10;
 /// How long the receiver waits for the sender's graceful close before tearing down anyway (B10).
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -44,9 +47,10 @@ struct Cli {
 enum Command {
     /// Generate (and store) this machine's identity, then print its fingerprint.
     Keygen,
-    /// Send a file. By key through the relay by default, or directly with `--listen`.
+    /// Send files or folders. By key through the relay by default, or directly with `--listen`.
     Send {
-        path: PathBuf,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
         /// Dev/LAN mode: listen on this address directly instead of using the relay.
         #[arg(long)]
         listen: Option<SocketAddr>,
@@ -151,7 +155,9 @@ impl From<CoreError> for CliError {
                 CliError::Network(anyhow::Error::new(e))
             }
             CoreError::PeerReported(_) => CliError::Other(anyhow::Error::new(e)),
-            CoreError::DestinationExists(_) => CliError::Usage(e.to_string()),
+            CoreError::DestinationExists(_) | CoreError::Source(_) => {
+                CliError::Usage(display_safe(&e.to_string()))
+            }
         }
     }
 }
@@ -161,10 +167,17 @@ async fn main() {
     keyp_observability::init(keyp_observability::Profile::Client);
     let result = match Cli::parse().command {
         Command::Keygen => keygen().map_err(CliError::from),
-        Command::Send { path, listen, code } => match (listen, code) {
-            (Some(addr), _) => send_direct(path, addr).await,
-            (None, true) => send_by_code(path).await,
-            (None, false) => send_by_key(path).await,
+        Command::Send {
+            paths,
+            listen,
+            code,
+        } => match prepare_source(&paths).await {
+            Err(e) => Err(e),
+            Ok(source) => match (listen, code) {
+                (Some(addr), _) => send_direct(source, addr).await,
+                (None, true) => send_by_code(source).await,
+                (None, false) => send_by_key(source).await,
+            },
         },
         Command::Recv {
             ticket,
@@ -310,6 +323,25 @@ fn progress_bar(total: u64) -> indicatif::ProgressBar {
 
 // ---- by key (S2) -------------------------------------------------------------------------------
 
+/// Collect and hash what is to be sent, reporting anything that will be left out.
+async fn prepare_source(paths: &[PathBuf]) -> std::result::Result<Source, CliError> {
+    println!("hashing...");
+    let source = prepare(paths).await?;
+    for path in source.skipped() {
+        eprintln!(
+            "warning: skipping {} (not a regular file or directory)",
+            display_safe(&path.display().to_string())
+        );
+    }
+    let offer = source.offer();
+    println!(
+        "ready to send {} file(s), {} bytes",
+        offer.files.len(),
+        offer.total_size()
+    );
+    Ok(source)
+}
+
 /// Poll the active transport path every 300 ms and update the progress bar's trailing message.
 /// Runs until aborted by the caller.
 fn spawn_path_watcher(magic: Arc<MagicSocket>, bar: BarSlot) -> tokio::task::JoinHandle<()> {
@@ -328,7 +360,7 @@ fn spawn_path_watcher(magic: Arc<MagicSocket>, bar: BarSlot) -> tokio::task::Joi
     })
 }
 
-async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
+async fn send_by_key(source: Source) -> std::result::Result<(), CliError> {
     let identity = load_or_generate()?;
     let config = load_config()?;
     let relay_url = config
@@ -389,7 +421,7 @@ async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
 
     // Run the transfer, then ALWAYS unpublish (single-use) regardless of how it ended, so the
     // key can't be resolved again while it points at a finished/closed session (B20).
-    let outcome = serve_one_transfer(&server, magic.clone(), &path).await;
+    let outcome = serve_one_transfer(&server, magic.clone(), &source).await;
 
     let sig = identity.sign(&unpublish_signing_bytes(
         &identity.id_fingerprint(),
@@ -412,20 +444,18 @@ async fn send_by_key(path: PathBuf) -> std::result::Result<(), CliError> {
 async fn serve_one_transfer(
     server: &Server,
     magic: Arc<MagicSocket>,
-    path: &std::path::Path,
+    source: &Source,
 ) -> std::result::Result<(), CliError> {
     let connection = server.accept().await.map_err(CliError::Network)?;
 
-    let total = std::fs::metadata(path)
-        .map_err(|e| CliError::Other(e.into()))?
-        .len();
+    let total = source.offer().total_size();
     let bar: BarSlot = Arc::new(StdMutex::new(Some(progress_bar(total))));
     // ProgressBar is Arc-backed; this clone is a second handle to the same bar (one for the
     // watcher slot, one for the send closure).
     let pb = bar.lock().unwrap().clone().unwrap();
     let watcher = spawn_path_watcher(magic, bar.clone());
     let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
-    let outcome = send_file(&mut tx, &mut rx, path, |n| pb.set_position(n)).await;
+    let outcome = send_files(&mut tx, &mut rx, source, |n| pb.set_position(n)).await;
     watcher.abort();
     match outcome? {
         SendOutcome::Completed => pb.finish_with_message("done"),
@@ -444,7 +474,7 @@ async fn serve_one_transfer(
 /// Send by short code (S5): claim a mailbox slot, hand out the speakable code, run the PAKE
 /// handshake to deliver the sealed connection info, then serve the transfer like by-key mode.
 /// Nothing is published to discovery — the receiver gets everything via the mailbox.
-async fn send_by_code(path: PathBuf) -> std::result::Result<(), CliError> {
+async fn send_by_code(source: Source) -> std::result::Result<(), CliError> {
     let identity = load_or_generate()?;
     let config = load_config()?;
     let relay_url = config
@@ -485,7 +515,7 @@ async fn send_by_code(path: PathBuf) -> std::result::Result<(), CliError> {
     handshake.finish(&info).await.map_err(CliError::Other)?;
     println!("receiver authenticated; transferring...");
 
-    serve_one_transfer(&server, magic, &path).await
+    serve_one_transfer(&server, magic, &source).await
 }
 
 async fn recv_by_key(
@@ -634,20 +664,17 @@ async fn discovery_request(
 
 // ---- direct (S1 dev/LAN) -----------------------------------------------------------------------
 
-async fn send_direct(path: PathBuf, listen: SocketAddr) -> std::result::Result<(), CliError> {
+async fn send_direct(source: Source, listen: SocketAddr) -> std::result::Result<(), CliError> {
     let identity = load_or_generate()?;
     let server = Server::bind(listen, &identity)?;
     println!("listening on {}", server.local_addr()?);
     println!("your fingerprint: {}", identity.fingerprint());
     println!("waiting for the receiver to connect...");
 
-    let total = std::fs::metadata(&path)
-        .map_err(|e| CliError::Other(e.into()))?
-        .len();
-    let pb = progress_bar(total);
+    let pb = progress_bar(source.offer().total_size());
     let connection = server.accept().await.map_err(CliError::Network)?;
     let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
-    match send_file(&mut tx, &mut rx, &path, |n| pb.set_position(n)).await? {
+    match send_files(&mut tx, &mut rx, &source, |n| pb.set_position(n)).await? {
         SendOutcome::Completed => pb.finish_with_message("done"),
         SendOutcome::Declined => {
             pb.finish_and_clear();
@@ -705,10 +732,10 @@ async fn receive_and_report(
     record_fp: Option<(PathBuf, [u8; 32])>,
 ) -> std::result::Result<(), CliError> {
     let bar_d = bar.clone();
-    let decide = |offer: &FileEntry| {
+    let decide = |offer: &Offer| {
         let accepted = accept_offer(offer, yes, &sender_label);
         if accepted {
-            *bar_d.lock().unwrap() = Some(progress_bar(offer.size));
+            *bar_d.lock().unwrap() = Some(progress_bar(offer.total_size()));
             if let Some((dir, fp)) = &record_fp {
                 if let Err(e) = remember_sender(dir, fp) {
                     eprintln!("warning: could not update trust store: {e:#}");
@@ -724,7 +751,7 @@ async fn receive_and_report(
         }
     };
 
-    let result = receive_file(tx, rx, out, decide, on_progress).await?;
+    let result = receive_files(tx, rx, out, decide, on_progress).await?;
     if let Some(pb) = bar.lock().unwrap().as_ref() {
         pb.finish_with_message("done");
     }
@@ -733,20 +760,28 @@ async fn receive_and_report(
             println!("declined.");
             return Err(CliError::Declined);
         }
-        ReceiveResult::Completed { offer, path } => {
-            println!(
-                "received {} ({} bytes) [verified]",
-                display_safe(&offer.name),
-                offer.size
-            );
-            println!("saved to {}", path.display());
+        ReceiveResult::Completed { offer, paths } => {
+            match offer.files.as_slice() {
+                [file] => println!(
+                    "received {} ({} bytes) [verified]",
+                    display_safe(&file.name),
+                    file.size
+                ),
+                files => println!(
+                    "received {} files ({} bytes) [verified]",
+                    files.len(),
+                    offer.total_size()
+                ),
+            }
+            for path in paths.iter().take(LISTED) {
+                println!("saved to {}", display_safe(&path.display().to_string()));
+            }
+            if paths.len() > LISTED {
+                println!("... and {} more", paths.len() - LISTED);
+            }
         }
-        ReceiveResult::HashMismatch { offer } => {
-            println!(
-                "received {} ({} bytes) [MISMATCH] — discarded",
-                display_safe(&offer.name),
-                offer.size
-            );
+        ReceiveResult::HashMismatch { name, .. } => {
+            println!("received {} [MISMATCH] — discarded", display_safe(&name));
             return Err(CliError::Verification);
         }
     }
@@ -759,13 +794,46 @@ fn display_safe(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
-fn accept_offer(offer: &FileEntry, yes: bool, sender_label: &str) -> bool {
-    println!(
-        "incoming file: {} ({} bytes) — {}",
-        display_safe(&offer.name),
-        offer.size,
-        display_safe(sender_label)
-    );
+/// The lines shown to the receiver before accepting; peer-controlled names are sanitised.
+fn describe_offer(offer: &Offer) -> Vec<String> {
+    if let ([file], true) = (offer.files.as_slice(), offer.dirs.is_empty()) {
+        if !file.name.contains('/') {
+            return vec![format!(
+                "incoming file: {} ({} bytes)",
+                display_safe(&file.name),
+                file.size
+            )];
+        }
+    }
+    let top = offer.top_level();
+    let mut names: Vec<String> = top.iter().take(LISTED).map(|n| display_safe(n)).collect();
+    if top.len() > LISTED {
+        names.push("...".to_string());
+    }
+    let mut lines = vec![format!(
+        "incoming: {} files, {} bytes: {}",
+        offer.files.len(),
+        offer.total_size(),
+        names.join(", ")
+    )];
+    for file in offer.files.iter().take(LISTED) {
+        lines.push(format!(
+            "  {} ({} bytes)",
+            display_safe(&file.name),
+            file.size
+        ));
+    }
+    if offer.files.len() > LISTED {
+        lines.push(format!("  ... and {} more", offer.files.len() - LISTED));
+    }
+    lines
+}
+
+fn accept_offer(offer: &Offer, yes: bool, sender_label: &str) -> bool {
+    for line in describe_offer(offer) {
+        println!("{line}");
+    }
+    println!("{}", display_safe(sender_label));
     if yes {
         return true;
     }
@@ -844,6 +912,53 @@ mod tests {
         let b = resolve("quic://127.0.0.1:7824").await.unwrap();
         assert_eq!(a, b);
         assert_eq!(a.port(), 7824);
+    }
+
+    fn offer(names: &[&str]) -> Offer {
+        Offer {
+            files: names
+                .iter()
+                .map(|name| keyp_wire::FileEntry {
+                    name: name.to_string(),
+                    size: 2,
+                    hash: [0; 32],
+                })
+                .collect(),
+            dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn send_takes_several_paths_and_needs_at_least_one() {
+        let cli = Cli::try_parse_from(["keyp", "send", "a", "b", "--code"]).unwrap();
+        assert!(matches!(cli.command, Command::Send { paths, code: true, .. } if paths.len() == 2));
+        assert!(Cli::try_parse_from(["keyp", "send"]).is_err());
+    }
+
+    #[test]
+    fn a_single_file_is_described_on_one_line() {
+        assert_eq!(
+            describe_offer(&offer(&["a.txt"])),
+            ["incoming file: a.txt (2 bytes)"]
+        );
+    }
+
+    #[test]
+    fn a_folder_is_described_with_totals_and_a_capped_listing() {
+        let names: Vec<String> = (0..14).map(|i| format!("pics/{i:02}.jpg")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+
+        let lines = describe_offer(&offer(&names));
+
+        assert_eq!(lines[0], "incoming: 14 files, 28 bytes: pics");
+        assert_eq!(lines[1], "  pics/00.jpg (2 bytes)");
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[11], "  ... and 4 more");
+    }
+
+    #[test]
+    fn an_unusable_source_is_a_usage_error() {
+        assert_eq!(CliError::from(CoreError::Source("x".into())).code(), 2);
     }
 
     #[test]

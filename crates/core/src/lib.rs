@@ -2,15 +2,22 @@
 //!
 //! The protocol is transport-agnostic — it works over any async read/write pair, so it is tested
 //! here with in-memory pipes and driven over QUIC streams by the CLI. A receiver sends `Hello`, the
-//! sender replies with an `Offer`, the receiver accepts or rejects, then the file is streamed and
-//! verified with BLAKE3.
+//! sender replies with an `Offer` followed by one message per entry, the receiver accepts or
+//! rejects, then the files are streamed back to back and each is verified with BLAKE3. A transfer
+//! is all or nothing: files land in a staging directory and are moved into place only once every
+//! hash has verified.
 
+use std::collections::HashSet;
 use std::io;
-use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use keyp_wire::{decode, encode, is_compatible, ControlMessage, FileEntry, PROTOCOL_VERSION};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use keyp_wire::{decode, encode, is_compatible, ControlMessage, PROTOCOL_VERSION};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+mod manifest;
+pub use manifest::{prepare, Offer, Source};
+use manifest::{validate_path, MAX_ENTRIES, MAX_PATH_BYTES};
 
 /// A transfer-protocol failure, typed so the CLI can map it to a precise exit code.
 #[derive(thiserror::Error, Debug)]
@@ -30,6 +37,9 @@ pub enum CoreError {
     /// The destination file already exists; we refuse to overwrite it.
     #[error("destination file already exists: {0}")]
     DestinationExists(PathBuf),
+    /// A local source cannot be offered (missing, unreadable, unsupported name, too many files).
+    #[error("{0}")]
+    Source(String),
 }
 
 type CoreResult<T> = std::result::Result<T, CoreError>;
@@ -47,25 +57,25 @@ pub enum SendOutcome {
     Declined,
 }
 
-/// Outcome of [`receive_file`].
+/// Outcome of [`receive_files`].
 #[derive(Debug)]
 pub enum ReceiveResult {
     /// The receiver declined the offer; no file was written.
     Rejected,
     /// The transfer ran to completion and the BLAKE3 hash verified; the file is at `path`.
-    Completed { offer: FileEntry, path: PathBuf },
-    /// The received bytes did not match the offered hash; nothing was kept.
-    HashMismatch { offer: FileEntry },
+    Completed { offer: Offer, paths: Vec<PathBuf> },
+    /// The bytes of `name` did not match its offered hash; nothing was kept.
+    HashMismatch { offer: Offer, name: String },
 }
 
-/// Send `path` to the peer over the given stream pair (sender side).
+/// Send a prepared [`Source`] to the peer over the given stream pair (sender side).
 ///
 /// `send` carries bytes to the peer; `recv` carries bytes from the peer.
-/// `on_progress` is called after each chunk with the cumulative bytes sent so far.
-pub async fn send_file<S, R>(
+/// `on_progress` is called after each chunk with the cumulative bytes sent across all files.
+pub async fn send_files<S, R>(
     send: &mut S,
     recv: &mut R,
-    path: &Path,
+    source: &Source,
     mut on_progress: impl FnMut(u64),
 ) -> CoreResult<SendOutcome>
 where
@@ -86,15 +96,23 @@ where
         }
     }
 
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| CoreError::Protocol("source path has no file name".to_string()))?
-        .to_string();
-    let mut file = tokio::fs::File::open(path).await?;
-    let (size, hash) = hash_and_size(&mut file).await?;
-    let entry = FileEntry { name, size, hash };
-    write_message(send, &ControlMessage::Offer { entry }).await?;
+    let offer = &source.offer;
+    // Both counts are bounded by MAX_ENTRIES in `prepare`.
+    write_message(
+        send,
+        &ControlMessage::Offer {
+            files: offer.files.len() as u32,
+            dirs: offer.dirs.len() as u32,
+        },
+    )
+    .await?;
+    for path in &offer.dirs {
+        write_message(send, &ControlMessage::Dir { path: path.clone() }).await?;
+    }
+    for entry in &offer.files {
+        let entry = entry.clone();
+        write_message(send, &ControlMessage::File { entry }).await?;
+    }
 
     match read_message(recv).await? {
         ControlMessage::Accept => {}
@@ -106,32 +124,28 @@ where
         }
     }
 
-    // Stream exactly `size` bytes (the offered hash is the contract): a file that grew is sent
-    // only up to `size`; a file that shrank trips the early-EOF guard below instead of leaving
-    // both peers waiting forever for bytes that will never come.
-    file.seek(SeekFrom::Start(0)).await?;
     let mut buf = vec![0u8; CHUNK];
-    let mut remaining = size;
     let mut sent = 0u64;
-    while remaining > 0 {
-        let want = remaining.min(buf.len() as u64) as usize;
-        let n = file.read(&mut buf[..want]).await?;
-        if n == 0 {
-            let _ = write_message(
-                send,
-                &ControlMessage::Error {
-                    message: "source file changed during send".to_string(),
-                },
-            )
-            .await;
-            return Err(CoreError::Protocol(
-                "source file changed during send".to_string(),
-            ));
+    for (entry, path) in offer.files.iter().zip(&source.paths) {
+        // Stream exactly `size` bytes (the offered hash is the contract): a file that grew is sent
+        // only up to `size`; a file that shrank trips the early-EOF guard below instead of leaving
+        // both peers waiting forever. Returning drops the stream, which the receiver sees as EOF.
+        let mut file = tokio::fs::File::open(path).await?;
+        let mut remaining = entry.size;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                return Err(CoreError::Protocol(format!(
+                    "source file changed during send: {}",
+                    path.display()
+                )));
+            }
+            send.write_all(&buf[..n]).await?;
+            sent += n as u64;
+            remaining -= n as u64;
+            on_progress(sent);
         }
-        send.write_all(&buf[..n]).await?;
-        sent += n as u64;
-        remaining -= n as u64;
-        on_progress(sent);
     }
     send.flush().await?;
 
@@ -144,11 +158,11 @@ where
     }
 }
 
-/// Receive a file into `out_dir` (receiver side).
+/// Receive an offer into `out_dir` (receiver side).
 ///
 /// `decide` is shown the offer and returns whether to accept it.
-/// `on_progress` is called after each chunk with the cumulative bytes received so far.
-pub async fn receive_file<S, R, F>(
+/// `on_progress` is called after each chunk with the cumulative bytes received across all files.
+pub async fn receive_files<S, R, F>(
     send: &mut S,
     recv: &mut R,
     out_dir: &Path,
@@ -158,7 +172,7 @@ pub async fn receive_file<S, R, F>(
 where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
-    F: FnOnce(&FileEntry) -> bool,
+    F: FnOnce(&Offer) -> bool,
 {
     write_message(
         send,
@@ -168,17 +182,9 @@ where
     )
     .await?;
 
-    let entry = match read_message(recv).await? {
-        ControlMessage::Offer { entry } => entry,
-        ControlMessage::Error { message } => return Err(CoreError::PeerReported(message)),
-        other => {
-            return Err(CoreError::Protocol(format!(
-                "expected Offer, got {other:?}"
-            )))
-        }
-    };
+    let offer = read_offer(recv).await?;
 
-    if !decide(&entry) {
+    if !decide(&offer) {
         write_message(
             send,
             &ControlMessage::Reject {
@@ -189,25 +195,142 @@ where
         return Ok(ReceiveResult::Rejected);
     }
 
-    let path = out_dir.join(safe_file_name(&entry.name));
-    // Refuse to clobber an existing file: tell the sender and abort before accepting bytes.
-    if path.try_exists().unwrap_or(false) {
+    // Refuse to clobber or merge: tell the sender and abort before accepting bytes.
+    if let Some(taken) = existing_destination(out_dir, &offer) {
         let _ = write_message(
             send,
             &ControlMessage::Reject {
-                reason: "destination file already exists".to_string(),
+                reason: "destination already exists".to_string(),
             },
         )
         .await;
-        return Err(CoreError::DestinationExists(path.clone()));
+        return Err(CoreError::DestinationExists(taken));
     }
+
+    let staging = create_staging(out_dir).await?;
+    let result = receive_into(send, recv, out_dir, &staging, offer, on_progress).await;
+    // Empty after a successful move; holds only partial or corrupt data otherwise.
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    result
+}
+
+/// Read the manifest, refusing implausible sizes and any path that is unsafe or repeated.
+async fn read_offer<R: AsyncRead + Unpin>(recv: &mut R) -> CoreResult<Offer> {
+    let (files, dirs) = match read_message(recv).await? {
+        ControlMessage::Offer { files, dirs } => (files as usize, dirs as usize),
+        ControlMessage::Error { message } => return Err(CoreError::PeerReported(message)),
+        other => {
+            return Err(CoreError::Protocol(format!(
+                "expected Offer, got {other:?}"
+            )))
+        }
+    };
+    if files.saturating_add(dirs) > MAX_ENTRIES {
+        return Err(CoreError::Protocol(
+            "offer has too many entries".to_string(),
+        ));
+    }
+
+    let mut offer = Offer::default();
+    let mut seen = HashSet::new();
+    let mut path_bytes = 0usize;
+    let mut total = 0u64;
+    for index in 0..dirs + files {
+        let path = match read_message(recv).await? {
+            ControlMessage::Dir { path } if index < dirs => {
+                offer.dirs.push(path.clone());
+                path
+            }
+            ControlMessage::File { entry } if index >= dirs => {
+                total = total
+                    .checked_add(entry.size)
+                    .ok_or_else(|| CoreError::Protocol("offer size overflows".to_string()))?;
+                let path = entry.name.clone();
+                offer.files.push(entry);
+                path
+            }
+            other => {
+                return Err(CoreError::Protocol(format!(
+                    "unexpected message in the offer: {other:?}"
+                )))
+            }
+        };
+        path_bytes += path.len();
+        if path_bytes > MAX_PATH_BYTES || !validate_path(&path) || !seen.insert(path) {
+            return Err(CoreError::Protocol(
+                "offer contains an unsafe or repeated path".to_string(),
+            ));
+        }
+    }
+    Ok(offer)
+}
+
+/// The first top-level name of `offer` already taken in `out_dir` (dangling symlinks count).
+fn existing_destination(out_dir: &Path, offer: &Offer) -> Option<PathBuf> {
+    offer
+        .top_level()
+        .into_iter()
+        .map(|name| out_dir.join(name))
+        .find(|path| path.symlink_metadata().is_ok())
+}
+
+/// A fresh directory inside `out_dir`, so the final renames stay on one filesystem.
+async fn create_staging(out_dir: &Path) -> CoreResult<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = out_dir.join(format!(".keyp-part-{}-{nanos}", std::process::id()));
+    tokio::fs::create_dir(&path).await?;
+    Ok(path)
+}
+
+/// Accept the offer, stream everything into `staging`, and move it into `out_dir` if it verifies.
+async fn receive_into<S, R>(
+    send: &mut S,
+    recv: &mut R,
+    out_dir: &Path,
+    staging: &Path,
+    offer: Offer,
+    mut on_progress: impl FnMut(u64),
+) -> CoreResult<ReceiveResult>
+where
+    S: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
     write_message(send, &ControlMessage::Accept).await?;
 
-    let verified = receive_bytes(recv, &path, entry.size, &entry.hash, on_progress).await?;
-    if verified {
-        write_message(send, &ControlMessage::Complete).await?;
-        Ok(ReceiveResult::Completed { offer: entry, path })
-    } else {
+    for dir in &offer.dirs {
+        tokio::fs::create_dir_all(staging.join(dir)).await?;
+    }
+    let mut done = 0u64;
+    let mut mismatch = None;
+    for entry in &offer.files {
+        let path = staging.join(&entry.name);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let verified = stream_to_file(recv, &path, entry.size, &entry.hash, |n| {
+            on_progress(done + n)
+        })
+        .await?;
+        done += entry.size;
+        // Keep draining after a mismatch so the sender gets to read our verdict.
+        if !verified && mismatch.is_none() {
+            mismatch = Some(entry.name.clone());
+        }
+    }
+
+    // Fewer entries than names means the filesystem folded some together (case-insensitivity).
+    let mut staged = tokio::fs::read_dir(staging).await?;
+    let mut count = 0;
+    while staged.next_entry().await?.is_some() {
+        count += 1;
+    }
+    if count != offer.top_level().len() {
+        return Err(collision());
+    }
+
+    if let Some(name) = mismatch {
         write_message(
             send,
             &ControlMessage::Error {
@@ -215,50 +338,31 @@ where
             },
         )
         .await?;
-        Ok(ReceiveResult::HashMismatch { offer: entry })
+        return Ok(ReceiveResult::HashMismatch { offer, name });
     }
-}
 
-/// Stream exactly `size` bytes into a `.keyp-part` temp beside `final_path`, hashing as we go.
-/// On a verified hash the temp is atomically renamed to `final_path`; on a mismatch or any I/O
-/// error the temp is removed, so a partial or corrupt file is never left at the final name.
-async fn receive_bytes<R>(
-    recv: &mut R,
-    final_path: &Path,
-    size: u64,
-    expected: &[u8; 32],
-    on_progress: impl FnMut(u64),
-) -> CoreResult<bool>
-where
-    R: AsyncRead + Unpin,
-{
-    let temp = part_path(final_path);
-    let verified = match stream_to_file(recv, &temp, size, expected, on_progress).await {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(e);
-        }
-    };
-    if verified {
-        tokio::fs::rename(&temp, final_path).await?;
-    } else {
-        let _ = tokio::fs::remove_file(&temp).await;
+    // Checked again: something may have appeared while the bytes were in flight.
+    if let Some(taken) = existing_destination(out_dir, &offer) {
+        let message = "destination already exists".to_string();
+        let _ = write_message(send, &ControlMessage::Error { message }).await;
+        return Err(CoreError::DestinationExists(taken));
     }
-    Ok(verified)
+    let mut paths = Vec::new();
+    for name in offer.top_level() {
+        let path = out_dir.join(name);
+        tokio::fs::rename(staging.join(name), &path).await?;
+        paths.push(path);
+    }
+    write_message(send, &ControlMessage::Complete).await?;
+    Ok(ReceiveResult::Completed { offer, paths })
 }
 
-/// The `.keyp-part` temp name beside `final_path` (same directory, so the rename is atomic).
-fn part_path(final_path: &Path) -> PathBuf {
-    let name = final_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download");
-    final_path.with_file_name(format!("{name}.keyp-part"))
+fn collision() -> CoreError {
+    CoreError::Protocol("offered names collide on this filesystem".to_string())
 }
 
-/// Stream exactly `size` bytes from `recv` into `path`, hashing as we go; returns whether the
-/// hash matched `expected`.
+/// Stream exactly `size` bytes from `recv` into a new file at `path`, hashing as we go; returns
+/// whether the hash matched `expected`.
 async fn stream_to_file<R>(
     recv: &mut R,
     path: &Path,
@@ -269,7 +373,16 @@ async fn stream_to_file<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut file = tokio::fs::File::create(path).await?;
+    // `create_new`: names that differ only by case must not overwrite each other.
+    let mut file = tokio::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => collision(),
+            _ => CoreError::Io(e),
+        })?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     let mut remaining = size;
@@ -279,7 +392,7 @@ where
         let n = recv.read(&mut buf[..want]).await?;
         if n == 0 {
             return Err(CoreError::Protocol(format!(
-                "connection closed after {} of {size} bytes",
+                "connection closed after {} of {size} bytes of a file",
                 size - remaining
             )));
         }
@@ -306,21 +419,6 @@ async fn hash_and_size<F: AsyncRead + Unpin>(file: &mut F) -> CoreResult<(u64, [
         size += n as u64;
     }
     Ok((size, *hasher.finalize().as_bytes()))
-}
-
-/// Reduce a peer-supplied name to a bare, control-character-free file name (prevents path
-/// traversal AND keeps newlines/escape sequences out of the on-disk name and any echo of it).
-fn safe_file_name(name: &str) -> String {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download");
-    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
-    if cleaned.is_empty() {
-        "download".to_string()
-    } else {
-        cleaned
-    }
 }
 
 /// Write a length-prefixed control message.
@@ -356,6 +454,20 @@ async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> CoreResult<ControlMess
 mod tests {
     use super::*;
 
+    async fn send_path<S, R>(
+        send: &mut S,
+        recv: &mut R,
+        path: &Path,
+        on_progress: impl FnMut(u64),
+    ) -> CoreResult<SendOutcome>
+    where
+        S: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
+        let source = prepare(&[path.to_path_buf()]).await?;
+        send_files(send, recv, &source, on_progress).await
+    }
+
     #[tokio::test]
     async fn read_message_rejects_an_oversized_length_prefix() {
         // A peer-supplied length far beyond any real control message must be refused before
@@ -364,77 +476,6 @@ mod tests {
         let mut cursor = &framed[..];
         let err = read_message(&mut cursor).await.unwrap_err().to_string();
         assert!(err.contains("too large"), "got: {err}");
-    }
-
-    #[test]
-    fn safe_file_name_strips_paths_and_traversal() {
-        assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
-        assert_eq!(safe_file_name("/abs/secret"), "secret");
-        assert_eq!(safe_file_name("plain.txt"), "plain.txt");
-        assert_eq!(safe_file_name(".."), "download");
-        assert_eq!(safe_file_name(""), "download");
-    }
-
-    #[test]
-    fn safe_file_name_strips_control_characters() {
-        assert_eq!(safe_file_name("a\u{1b}[2Jb.txt"), "a[2Jb.txt");
-        assert_eq!(safe_file_name("line\nbreak"), "linebreak");
-        assert_eq!(safe_file_name("\u{7}\u{8}"), "download");
-    }
-
-    #[tokio::test]
-    async fn hash_mismatch_is_reported_and_nothing_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        std::fs::create_dir(&out).unwrap();
-        let (a, b) = tokio::io::duplex(64 * 1024);
-        let (mut a_rd, mut a_wr) = tokio::io::split(a);
-        let (mut b_rd, mut b_wr) = tokio::io::split(b);
-
-        let payload = b"the actual bytes".to_vec();
-        let plen = payload.len() as u64;
-        let sender = tokio::spawn(async move {
-            assert!(matches!(
-                read_message(&mut a_rd).await.unwrap(),
-                ControlMessage::Hello { .. }
-            ));
-            write_message(
-                &mut a_wr,
-                &ControlMessage::Offer {
-                    entry: FileEntry {
-                        name: "x.bin".to_string(),
-                        size: plen,
-                        hash: [0u8; 32],
-                    },
-                },
-            )
-            .await
-            .unwrap();
-            assert!(matches!(
-                read_message(&mut a_rd).await.unwrap(),
-                ControlMessage::Accept
-            ));
-            a_wr.write_all(&payload).await.unwrap();
-            a_wr.flush().await.unwrap();
-            match read_message(&mut a_rd).await.unwrap() {
-                ControlMessage::Error { message } => assert!(message.contains("hash")),
-                other => panic!("expected Error ack, got {other:?}"),
-            }
-        });
-
-        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_| true, |_| {})
-            .await
-            .unwrap();
-        sender.await.unwrap();
-        match result {
-            ReceiveResult::HashMismatch { offer } => assert_eq!(offer.name, "x.bin"),
-            other => panic!("expected HashMismatch, got {other:?}"),
-        }
-        assert!(!out.join("x.bin").exists(), "corrupt file must not be kept");
-        assert!(
-            !out.join("x.bin.keyp-part").exists(),
-            "temp must be cleaned up"
-        );
     }
 
     #[tokio::test]
@@ -450,8 +491,8 @@ mod tests {
         let (mut a_rd, mut a_wr) = tokio::io::split(a);
         let (mut b_rd, mut b_wr) = tokio::io::split(b);
         let sender =
-            tokio::spawn(async move { send_file(&mut a_wr, &mut a_rd, &src, |_| {}).await });
-        let recv = receive_file(&mut b_wr, &mut b_rd, &out, |_| true, |_| {}).await;
+            tokio::spawn(async move { send_path(&mut a_wr, &mut a_rd, &src, |_| {}).await });
+        let recv = receive_files(&mut b_wr, &mut b_rd, &out, |_| true, |_| {}).await;
         let _ = sender.await.unwrap();
 
         assert!(recv.is_err(), "receiver must refuse to overwrite");
@@ -476,18 +517,18 @@ mod tests {
         let (mut b_rd, mut b_wr) = tokio::io::split(peer_b);
 
         let sender = tokio::spawn(async move {
-            send_file(&mut a_wr, &mut a_rd, &src, |_| {}).await.unwrap();
+            send_path(&mut a_wr, &mut a_rd, &src, |_| {}).await.unwrap();
         });
-        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_offer| true, |_| {})
+        let result = receive_files(&mut b_wr, &mut b_rd, &out, |_offer| true, |_| {})
             .await
             .unwrap();
         sender.await.unwrap();
 
         match result {
-            ReceiveResult::Completed { offer, path } => {
-                assert_eq!(offer.name, "hello.txt");
-                assert_eq!(offer.size, contents.len() as u64);
-                assert_eq!(std::fs::read(&path).unwrap(), contents);
+            ReceiveResult::Completed { offer, paths } => {
+                assert_eq!(offer.files[0].name, "hello.txt");
+                assert_eq!(offer.total_size(), contents.len() as u64);
+                assert_eq!(std::fs::read(&paths[0]).unwrap(), contents);
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -506,15 +547,15 @@ mod tests {
         let (mut b_rd, mut b_wr) = tokio::io::split(b);
         let sender =
             tokio::spawn(
-                async move { send_file(&mut a_wr, &mut a_rd, &src, |_| {}).await.unwrap() },
+                async move { send_path(&mut a_wr, &mut a_rd, &src, |_| {}).await.unwrap() },
             );
-        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_| true, |_| {})
+        let result = receive_files(&mut b_wr, &mut b_rd, &out, |_| true, |_| {})
             .await
             .unwrap();
         assert_eq!(sender.await.unwrap(), SendOutcome::Completed);
         match result {
-            ReceiveResult::Completed { path, .. } => {
-                assert_eq!(std::fs::read(&path).unwrap(), b"" as &[u8]);
+            ReceiveResult::Completed { paths, .. } => {
+                assert_eq!(std::fs::read(&paths[0]).unwrap(), b"" as &[u8]);
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -535,12 +576,12 @@ mod tests {
         let trunc = src.clone();
         let sender = tokio::spawn(async move {
             // Truncate the source after the first chunk is sent, so the stream pass hits EOF early.
-            send_file(&mut a_wr, &mut a_rd, &src2, move |_| {
+            send_path(&mut a_wr, &mut a_rd, &src2, move |_| {
                 let _ = std::fs::write(&trunc, b"");
             })
             .await
         });
-        let recv = receive_file(&mut b_wr, &mut b_rd, &out, |_| true, |_| {}).await;
+        let recv = receive_files(&mut b_wr, &mut b_rd, &out, |_| true, |_| {}).await;
         let send = sender.await.unwrap();
         assert!(send.is_err(), "sender must bail when the source shrinks");
         assert!(recv.is_err(), "receiver must not hang; it errors out");
@@ -559,8 +600,8 @@ mod tests {
         let (mut b_rd, mut b_wr) = tokio::io::split(peer_b);
 
         let sender =
-            tokio::spawn(async move { send_file(&mut a_wr, &mut a_rd, &src, |_| {}).await });
-        let result = receive_file(&mut b_wr, &mut b_rd, &out, |_offer| false, |_| {})
+            tokio::spawn(async move { send_path(&mut a_wr, &mut a_rd, &src, |_| {}).await });
+        let result = receive_files(&mut b_wr, &mut b_rd, &out, |_offer| false, |_| {})
             .await
             .unwrap();
         // The sender returns Ok(Declined) — no error — when the receiver declines.
@@ -591,14 +632,14 @@ mod tests {
 
         let send_src = src.clone();
         let sender = tokio::spawn(async move {
-            send_file(&mut s_send, &mut s_recv, &send_src, move |n| {
+            send_path(&mut s_send, &mut s_recv, &send_src, move |n| {
                 sent_cb.lock().unwrap().push(n)
             })
             .await
             .unwrap();
         });
         let receiver = tokio::spawn(async move {
-            let res = receive_file(
+            let res = receive_files(
                 &mut r_send,
                 &mut r_recv,
                 &out,

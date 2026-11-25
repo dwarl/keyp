@@ -10,22 +10,15 @@ punching, and file protocol. No `iroh`/`sendme` dependency.
 
 ## Status
 
-Under active development, built in stages:
+Working and released (see [Releases](https://github.com/dwarl/keyp/releases) and
+[`CHANGELOG.md`](CHANGELOG.md)):
 
-- **S0 — scaffold & CI** ✅
-- **S1 — direct transport + file protocol** ✅ — encrypted, BLAKE3-verified file transfer between two
-  peers over QUIC (connecting by address for now)
-- **S2 — discovery + relay (connect by key, no IP)** ✅ *(code complete)* — own discovery + relay
-  servers, a custom `AsyncUdpSocket` (magicsock) tunnelling QUIC through the relay, strict identity
-  pinning from the key, and an end-to-end "transfer by key" test. Deploying the servers and the real
-  two-NAT acceptance run are the remaining manual steps — see [`deploy/README.md`](deploy/README.md).
-- **S3 — NAT hole punching** ✅ *(code complete)* — ICE-like connectivity checks over the relay,
-  server-reflexive candidates, and a transparent relay→direct path upgrade (relay stays as the
-  fallback for symmetric NATs). Proven in-repo against a faithful in-memory NAT simulator
-  (full-cone → direct; symmetric → relayed); the real two-NAT acceptance run remains a manual step.
-- **S4 — productization** *(in progress)* · **S5 — short codes + PAKE** ✅ *(code complete)* —
-  speakable single-use codes (`7-guitar-revenge`) secured by SPAKE2; the mailbox rendezvous lives
-  in the discovery server.
+- Transfer by `kp_…` key or short code, end-to-end encrypted, BLAKE3-verified
+- Own discovery + relay servers, NAT hole punching with relay fallback
+- Progress bar, typed exit codes, `config.toml`, trust store, `keyp doctor`, logging
+
+Not yet released: folder and multi-file transfer (see the changelog). Not yet implemented: resume of
+interrupted transfers.
 
 ## Install
 
@@ -77,7 +70,9 @@ connectivity. See [`deploy/README.md`](deploy/README.md) to run your own servers
 | `crates/core` | Session state machine; file protocol; chunking; BLAKE3 verified streaming |
 | `crates/discovery-server` | Binary: key/session → address/relay directory (signed records) |
 | `crates/relay-server` | Binary: encrypted-packet forwarder + rendezvous + reflexive-address report |
-| `crates/cli` | The `keyp` binary: `send` / `recv` / `keygen` (`trust` / `doctor` planned for S4) |
+| `crates/cli` | The `keyp` binary: `send` / `recv` / `keygen` / `trust` / `config` / `doctor` |
+| `crates/pake` | Short codes, SPAKE2 handshake, AEAD |
+| `crates/observability` | Shared `tracing` setup |
 | `crates/integration-tests` | End-to-end and negative-path tests |
 
 ## Build
@@ -87,7 +82,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-## Usage (S2: connecting by key)
+## Usage: connecting by key
 
 Point both peers at your discovery + relay servers (see [`deploy/README.md`](deploy/README.md) and
 `.env.example`), then:
@@ -108,6 +103,19 @@ the file is BLAKE3-verified on arrival. The transfer starts over the relay (so i
 NAT) and transparently upgrades to a direct peer-to-peer path when the NATs allow it, falling back
 to the relay otherwise. `keyp` prints the current `path: relayed` / `path: direct` as it goes.
 
+### Folders and several files
+
+```sh
+keyp send ./photos notes.txt
+keyp recv kp_… --out ./downloads
+```
+
+The receiver sees the list before accepting. A transfer is all or nothing: files are staged in a
+hidden `.keyp-part-…` directory and moved into place only after every hash verifies. Existing files
+and folders are never overwritten or merged into. Symlinks and special files inside a folder are
+skipped with a warning; permissions and timestamps are not preserved. If `keyp` is killed
+mid-transfer, the staging directory is left behind and can be deleted.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -120,7 +128,7 @@ to the relay otherwise. `keyp` prints the current `path: relayed` / `path: direc
 | `5` | Transfer declined by the receiver |
 | `6` | Key not found or expired |
 
-### Usage (S5: connecting by short code)
+### Usage: connecting by short code
 
 The sender can hand out a short speakable code instead of a `kp_…` key. The code is single-use,
 expires in ~2 minutes, and is secured by a PAKE (SPAKE2): an attacker who does not know the code
@@ -136,7 +144,7 @@ keyp send ./video.mp4 --code
 keyp recv 7-guitar-revenge --out ./downloads
 ```
 
-### Usage (S1: direct, by address — dev/LAN)
+### Usage: direct, by address (dev/LAN)
 
 ```sh
 keyp keygen                                    # create + print this machine's identity

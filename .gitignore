@@ -17,6 +17,20 @@ Cargo.lock.orig
 .env.*
 !.env.example
 
+# Server-specific deployment notes (host, user, runbook) — local only, never committed
+/deploy/deploy.conf
+
+# Local client installer with baked-in endpoints — local only (endpoints not hardcoded in git)
+/deploy/install-keyp-windows.ps1
+/deploy/install-keyp-windows.cmd
+/deploy/keyp.exe
+/deploy/keyp-windows-setup.zip
+/deploy/install-keyp-linux.sh
+/deploy/keyp
+/deploy/keyp-linux-setup.tar.gz
+/deploy/install-keyp-macos.sh
+/deploy/keyp-macos-setup.tar.gz
+
 # OS / editor
 .DS_Store
 *.swp

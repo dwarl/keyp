@@ -16,7 +16,7 @@ pub mod relay;
 pub mod ticket;
 
 /// Wire protocol version. Bump on any incompatible change to the message formats.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// A socket address in an explicit, version-stable wire form.
 ///
@@ -50,6 +50,7 @@ impl From<WireAddr> for SocketAddr {
 /// Metadata describing one file being offered for transfer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
+    /// Path relative to the destination, with `/` separators.
     pub name: String,
     pub size: u64,
     /// BLAKE3 hash of the file contents.
@@ -61,8 +62,13 @@ pub struct FileEntry {
 pub enum ControlMessage {
     /// First message from the connecting peer, announcing its protocol version.
     Hello { protocol_version: u16 },
-    /// Sender's description of the file on offer.
-    Offer { entry: FileEntry },
+    /// Announces an offer; followed by `dirs` [`Self::Dir`] and then `files` [`Self::File`]
+    /// messages, so the manifest is not bounded by the size of one control message.
+    Offer { files: u32, dirs: u32 },
+    /// An empty directory in the offer.
+    Dir { path: String },
+    /// One file in the offer. The file bytes follow later, in this order.
+    File { entry: FileEntry },
     /// Receiver accepts the offer.
     Accept,
     /// Receiver declines the offer.
@@ -142,8 +148,8 @@ mod tests {
     }
 
     #[test]
-    fn offer_round_trips_with_file_entry() {
-        let msg = ControlMessage::Offer {
+    fn file_round_trips_with_file_entry() {
+        let msg = ControlMessage::File {
             entry: FileEntry {
                 name: "video.mp4".to_string(),
                 size: 1024,

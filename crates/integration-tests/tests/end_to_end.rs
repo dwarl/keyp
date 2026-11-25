@@ -1,6 +1,6 @@
 //! End-to-end transfer over a real QUIC loopback connection, exercising transport + core together.
 
-use keyp_core::{receive_file, send_file, ReceiveResult};
+use keyp_core::{prepare, receive_files, send_files, ReceiveResult};
 use keyp_identity::Identity;
 use keyp_transport::{connect, Server};
 
@@ -14,6 +14,8 @@ async fn direct_transfer_over_quic_is_verified() {
     let out = dir.path().join("out");
     std::fs::create_dir(&out).unwrap();
 
+    let source = prepare(&[src]).await.unwrap();
+
     let identity = Identity::generate().unwrap();
     let expected_fingerprint = identity.fingerprint();
     let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
@@ -22,7 +24,7 @@ async fn direct_transfer_over_quic_is_verified() {
     let sender = tokio::spawn(async move {
         let connection = server.accept().await.unwrap();
         let (mut tx, mut rx) = connection.accept_bi().await.unwrap();
-        send_file(&mut tx, &mut rx, &src, |_| {}).await.unwrap();
+        send_files(&mut tx, &mut rx, &source, |_| {}).await.unwrap();
         connection.close();
         server.wait_idle().await;
     });
@@ -35,7 +37,7 @@ async fn direct_transfer_over_quic_is_verified() {
     );
 
     let (mut tx, mut rx) = connection.open_bi().await.unwrap();
-    let result = receive_file(&mut tx, &mut rx, &out, |_| true, |_| {})
+    let result = receive_files(&mut tx, &mut rx, &out, |_| true, |_| {})
         .await
         .unwrap();
     // Await the sender's graceful close so our Complete ack is delivered before teardown (B10).
@@ -43,10 +45,10 @@ async fn direct_transfer_over_quic_is_verified() {
     sender.await.unwrap();
 
     match result {
-        ReceiveResult::Completed { offer, path } => {
-            assert_eq!(offer.name, "payload.bin");
-            assert_eq!(offer.size, data.len() as u64);
-            assert_eq!(std::fs::read(&path).unwrap(), data);
+        ReceiveResult::Completed { offer, paths } => {
+            assert_eq!(offer.files[0].name, "payload.bin");
+            assert_eq!(offer.total_size(), data.len() as u64);
+            assert_eq!(std::fs::read(&paths[0]).unwrap(), data);
         }
         other => panic!("expected Completed, got {other:?}"),
     }

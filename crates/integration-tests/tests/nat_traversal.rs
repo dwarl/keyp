@@ -8,12 +8,11 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use keyp_core::{receive_file, send_file, ReceiveResult};
+use keyp_core::{prepare, receive_files, send_files, Offer, ReceiveResult};
 use keyp_identity::Identity;
 use keyp_magicsock::{DatagramSocket, MagicSocket, SYNTHETIC_PEER_ADDR};
 use keyp_transport::{connect_on, Server};
 use keyp_wire::relay::Role;
-use keyp_wire::FileEntry;
 
 use support::{Harness, Mapping};
 
@@ -37,9 +36,8 @@ async fn transfer(
     let sender_task = tokio::spawn(async move {
         let conn = server.accept().await.unwrap();
         let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
-        send_file(&mut tx, &mut rx, &send_src, |_| {})
-            .await
-            .unwrap();
+        let source = prepare(&[send_src]).await.unwrap();
+        send_files(&mut tx, &mut rx, &source, |_| {}).await.unwrap();
         conn.close();
         server.wait_idle().await;
     });
@@ -48,12 +46,12 @@ async fn transfer(
     let path = tokio::time::timeout(Duration::from_secs(30), async move {
         let conn = connect_on(magic_b, SYNTHETIC_PEER_ADDR, pin).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-        let accept = |_offer: &FileEntry| true;
-        let path = match receive_file(&mut tx, &mut rx, &out, accept, |_| {})
+        let accept = |_offer: &Offer| true;
+        let path = match receive_files(&mut tx, &mut rx, &out, accept, |_| {})
             .await
             .unwrap()
         {
-            ReceiveResult::Completed { path, .. } => path,
+            ReceiveResult::Completed { mut paths, .. } => paths.remove(0),
             ReceiveResult::HashMismatch { .. } => panic!("unexpected hash mismatch"),
             ReceiveResult::Rejected => panic!("transfer was unexpectedly rejected"),
         };

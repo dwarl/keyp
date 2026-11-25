@@ -6,14 +6,13 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use keyp_cli::mailbox::{receiver_handshake, sender_claim};
-use keyp_core::{receive_file, send_file, ReceiveResult};
+use keyp_core::{prepare, receive_files, send_files, Offer, ReceiveResult};
 use keyp_identity::Identity;
 use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
 use keyp_pake::Code;
 use keyp_transport::{connect_on, Server};
 use keyp_wire::mailbox::ConnectInfo;
 use keyp_wire::relay::Role;
-use keyp_wire::FileEntry;
 use tokio::net::UdpSocket;
 
 fn start_server() -> SocketAddr {
@@ -113,9 +112,8 @@ async fn file_transfers_by_code_through_relay_and_discovery() {
         handshake.finish(&info).await.unwrap();
         let conn = server.accept().await.unwrap();
         let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
-        send_file(&mut tx, &mut rx, &send_src, |_| {})
-            .await
-            .unwrap();
+        let source = prepare(&[send_src]).await.unwrap();
+        send_files(&mut tx, &mut rx, &source, |_| {}).await.unwrap();
         conn.close();
         server.wait_idle().await;
     });
@@ -132,12 +130,12 @@ async fn file_transfers_by_code_through_relay_and_discovery() {
             .await
             .unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-        let accept = |_offer: &FileEntry| true;
-        let path = match receive_file(&mut tx, &mut rx, &out, accept, |_| {})
+        let accept = |_offer: &Offer| true;
+        let path = match receive_files(&mut tx, &mut rx, &out, accept, |_| {})
             .await
             .unwrap()
         {
-            ReceiveResult::Completed { path, .. } => path,
+            ReceiveResult::Completed { mut paths, .. } => paths.remove(0),
             ReceiveResult::HashMismatch { .. } => panic!("unexpected hash mismatch"),
             ReceiveResult::Rejected => panic!("transfer was unexpectedly rejected"),
         };

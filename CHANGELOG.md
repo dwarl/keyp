@@ -6,6 +6,15 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **Folders and multiple files.** `keyp send` takes any number of files and directories. Everything
+  is hashed before the key is shown, and received all or nothing.
+
+### Changed
+- **Breaking:** transfer protocol version 2. Both peers must run the same version; the relay and
+  discovery servers are unaffected.
+- A peer-supplied path that is unsafe now rejects the whole offer instead of being rewritten.
+
 ## [0.1.2] - 2026-06-18
 
 ### Fixed
