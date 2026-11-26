@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const BIG: usize = 300_000;
 
 struct Fixture {
+    // Removes the directory when dropped; only the Unix tests also read it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     tmp: tempfile::TempDir,
     src: PathBuf,
     out: PathBuf,

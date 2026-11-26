@@ -207,3 +207,24 @@ pub(crate) fn validate_path(path: &str) -> bool {
                 && !is_staging_name(part)
         })
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::validate_path;
+
+    #[test]
+    fn names_windows_would_reinterpret_are_refused() {
+        for path in [
+            "C:",
+            "dir/C:x",
+            "file:stream",
+            "dir./x",
+            "name ",
+            ".. ",
+            "a\\b",
+        ] {
+            assert!(!validate_path(path), "{path:?}");
+        }
+        assert!(validate_path("dir/file.txt"));
+    }
+}
