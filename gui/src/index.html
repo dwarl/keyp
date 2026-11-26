@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>keyp</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="mode" id="mode" role="tablist">
+        <button class="mode-btn" data-mode="send" role="tab">Send</button>
+        <button class="mode-btn" data-mode="receive" role="tab">Receive</button>
+      </div>
+      <div class="titlebar-title" id="title" data-tauri-drag-region></div>
+      <div class="spacer" data-tauri-drag-region></div>
+      <button class="icon-btn" id="settings-btn" title="Settings" aria-label="Settings"></button>
+    </header>
+    <main id="content"></main>
+    <footer id="actions"></footer>
+    <div class="drop-veil" id="drop-veil">
+      <div class="drop-veil-inner"><span id="drop-veil-icon"></span>Drop to add</div>
+    </div>
+  </body>
+</html>

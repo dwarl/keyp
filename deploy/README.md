@@ -104,7 +104,7 @@ docker ps                   # both Up
 ```
 
 **6. Point the clients** at `YOUR_VPS_HOST` (see "Point the clients" below), build the client from
-the current `master` (`cargo build --release -p keyp-cli` → `target/release/keyp`) so it speaks the
+the current `master` (`cargo build --release -p keyp` → `target/release/keyp`) so it speaks the
 current protocol (discovery framing v2 + relay v3), and run the acceptance test.
 
 **Updating later:** `git pull` / re-rsync → `docker build … -t keyp-servers .` →
@@ -133,7 +133,14 @@ export KEYP_DISCOVERY_URL=your-vps.example.com:8443
 export KEYP_RELAY_URL=your-vps.example.com:7824
 ```
 
-(See `.env.example` in the repo root.)
+(See `.env.example` in the repo root.) Alternatively, put them in the client's `config.toml`
+(`keyp config show` prints its path); environment variables take precedence over the file.
+
+**Desktop app (`gui/`):** open **Settings** (the icon at the top right) and fill in *Relay* and *Discovery* with the
+same `host:port` values — the app saves them to the same `config.toml` the CLI reads, so one setup
+covers both. **Check** runs the same checks as `keyp doctor`. If `KEYP_RELAY_URL` /
+`KEYP_DISCOVERY_URL` are set in the environment, they override the saved settings and the app says
+so.
 
 ## Acceptance test (the S2 "done" criterion)
 
@@ -147,8 +154,11 @@ keyp send ./file.bin            # prints a key like  kp_…
 keyp recv kp_…  --out ./downloads --yes
 ```
 
-The file should transfer and verify (BLAKE3). All traffic flows through the relay, so this works
-behind any NAT, including symmetric. (Direct hole-punched paths are S3.)
+The file should transfer and verify (BLAKE3). The session always starts through the relay, so it
+works behind any NAT, including symmetric; the peers then try to hole-punch a **direct** path and
+move the data onto it when it succeeds (the CLI progress bar shows `direct` / `relayed`, the app
+shows a *Direct* / *Relayed* pill). On the same LAN or behind friendly NATs the bytes go peer-to-peer
+and the relay only carries the handshake; behind symmetric NATs they stay on the relay.
 
 ## Security & hardening (exposing UDP to the internet)
 
@@ -197,4 +207,6 @@ Both ports are reachable by anyone, so be clear about what is and isn't defended
   drops published keys, which is fine — senders republish on each `keyp send`.
 - The discovery server generates a fresh QUIC identity on each start; clients trust it on first use
   (discovery is not a confidentiality boundary). Pinning the servers is an S4 concern.
-- Run both services close to your users (low RTT) — all bytes traverse the relay in S2.
+- Run both services close to your users (low RTT) — every session starts on the relay, and
+  transfers that cannot get a direct path (symmetric NATs) stay on it, so relay bandwidth is the
+  main cost of running the servers.

@@ -3,6 +3,10 @@
 **/target/
 Cargo.lock.orig
 
+# Desktop app (gui/): npm packages and Tauri's generated schemas
+/gui/node_modules/
+/gui/src-tauri/gen/
+
 # Learning notes (Russian explanations) — intentionally NOT version controlled
 /learning/
 

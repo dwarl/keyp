@@ -1,0 +1,802 @@
+//! keyp desktop app: a Tauri shell over [`keyp_cli::session`].
+//!
+//! The window sends by short code and receives by code or `kp_` key. Each transfer reports to the
+//! page over a [`Channel`]; an incoming offer waits for the page's [`answer`]. Identity, config
+//! and trust store are the same files the `keyp` CLI uses.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use keyp_cli::config::{Config, TrustMode};
+use keyp_cli::session::{self, SessionError, TransferEvent};
+use keyp_cli::trust::{self, Gate, TrustStore};
+use keyp_core::{prepare, CoreError, Offer, ReceiveResult, SendOutcome};
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::State;
+use tokio::sync::{mpsc, oneshot};
+
+/// How long an incoming offer waits for the user, matching the CLI prompt.
+const PROMPT_WAIT: Duration = Duration::from_secs(600);
+/// Progress is forwarded to the page at most this often.
+const PROGRESS_EVERY: Duration = Duration::from_millis(80);
+/// How many entries of an offer or a result are sent to the page.
+const LISTED: usize = 60;
+
+/// What the page is told while a transfer runs.
+#[derive(Clone, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum UiEvent {
+    /// Sending: everything is hashed and ready.
+    Prepared {
+        files: usize,
+        bytes: u64,
+        skipped: usize,
+    },
+    /// Sending: the code to read out to the receiver.
+    Code {
+        code: String,
+    },
+    Waiting,
+    /// Sending: the receiver proved it knows the code.
+    PeerAuthenticated,
+    /// The peer connection is up.
+    Connected,
+    /// Receiving: what the sender offers; answer with [`answer`].
+    Offer {
+        entries: Vec<Entry>,
+        more: usize,
+        files: usize,
+        total: u64,
+        present: u64,
+        sender: String,
+        new_sender: bool,
+    },
+    Path {
+        direct: bool,
+    },
+    Progress {
+        done: u64,
+    },
+}
+
+#[derive(Clone, Serialize)]
+struct Entry {
+    name: String,
+    size: u64,
+}
+
+/// A failed or interrupted transfer, by kind so the page can word it.
+#[derive(Debug, Serialize)]
+pub struct Failure {
+    kind: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn new(kind: &'static str, message: impl Into<String>) -> Self {
+        Failure {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<SessionError> for Failure {
+    fn from(e: SessionError) -> Self {
+        match e {
+            SessionError::Usage(m) => Failure::new("usage", m),
+            SessionError::Network(e) => Failure::new("network", format!("{e:#}")),
+            SessionError::NotFound => Failure::new(
+                "notFound",
+                "This code or key is unknown or has expired. Ask the sender for a new one.",
+            ),
+            SessionError::Other(e) => Failure::new("other", format!("{e:#}")),
+        }
+    }
+}
+
+impl From<CoreError> for Failure {
+    fn from(e: CoreError) -> Self {
+        SessionError::from(e).into()
+    }
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(e: anyhow::Error) -> Self {
+        Failure::new("other", format!("{e:#}"))
+    }
+}
+
+type Result<T> = std::result::Result<T, Failure>;
+
+/// The one transfer that may run at a time.
+#[derive(Default)]
+struct Transfer {
+    /// Fires to abandon the running transfer.
+    cancel: Mutex<Option<oneshot::Sender<()>>>,
+    /// The pending answer to an incoming offer.
+    answer: Arc<Mutex<Option<std_mpsc::Sender<bool>>>>,
+}
+
+impl Transfer {
+    fn begin(&self) -> Result<oneshot::Receiver<()>> {
+        let mut cancel = self.cancel.lock().unwrap();
+        if cancel.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            return Err(Failure::new("busy", "A transfer is already running."));
+        }
+        let (tx, rx) = oneshot::channel();
+        *cancel = Some(tx);
+        Ok(rx)
+    }
+
+    /// Run `work` until it ends or the transfer is cancelled.
+    async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let cancelled = self.begin()?;
+        let result = tokio::select! {
+            result = work => result,
+            _ = cancelled => Err(Failure::new("cancelled", "Cancelled.")),
+        };
+        self.cancel.lock().unwrap().take();
+        result
+    }
+
+    fn answer(&self, accept: bool) {
+        if let Some(tx) = self.answer.lock().unwrap().take() {
+            let _ = tx.send(accept);
+        }
+    }
+
+    fn cancel(&self) {
+        // Unblock a pending offer first: the transfer cannot be dropped while it waits on the answer.
+        self.answer(false);
+        if let Some(tx) = self.cancel.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+// ---- sending ----------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Sent {
+    files: usize,
+    bytes: u64,
+}
+
+/// Hash `paths` and send them to whoever enters the code this hands out.
+#[tauri::command]
+async fn send(
+    paths: Vec<PathBuf>,
+    events: Channel<UiEvent>,
+    transfer: State<'_, Transfer>,
+) -> Result<Sent> {
+    send_by_code(paths, &events, &transfer).await
+}
+
+async fn send_by_code(
+    paths: Vec<PathBuf>,
+    events: &Channel<UiEvent>,
+    transfer: &Transfer,
+) -> Result<Sent> {
+    transfer
+        .run(async {
+            let source = prepare(&paths).await?;
+            let offer = source.offer();
+            let (files, bytes) = (offer.files.len(), offer.total_size());
+            let _ = events.send(UiEvent::Prepared {
+                files,
+                bytes,
+                skipped: source.skipped().len(),
+            });
+            let config = load_config()?;
+            let (tx, rx) = mpsc::unbounded_channel();
+            match forward(session::send_by_code(&source, &config, tx), rx, events).await? {
+                SendOutcome::Completed => Ok(Sent { files, bytes }),
+                SendOutcome::Declined => {
+                    Err(Failure::new("declined", "The receiver declined the files."))
+                }
+            }
+        })
+        .await
+}
+
+// ---- receiving --------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Received {
+    files: usize,
+    bytes: u64,
+    paths: Vec<String>,
+}
+
+/// Find the sender behind a code or `kp_` key, vet it against the trust store, then receive
+/// into `out_dir` once the page accepts the offer.
+#[tauri::command]
+async fn receive(
+    input: String,
+    out_dir: PathBuf,
+    events: Channel<UiEvent>,
+    transfer: State<'_, Transfer>,
+) -> Result<Received> {
+    receive_into(&input, &out_dir, &events, &transfer).await
+}
+
+async fn receive_into(
+    input: &str,
+    out_dir: &Path,
+    events: &Channel<UiEvent>,
+    transfer: &Transfer,
+) -> Result<Received> {
+    let answers = transfer.answer.clone();
+    transfer
+        .run(async {
+            let input = input.trim();
+            let config = load_config()?;
+            let info = if input.starts_with("kp_") {
+                session::locate_by_key(input, &config).await?
+            } else {
+                session::locate_by_code(input, &config).await?
+            };
+
+            let dir = keyp_cli::paths::config_dir()?;
+            let store = TrustStore::load(&dir)?;
+            let fingerprint = info.id_fingerprint;
+            let (sender, new_sender) = match trust::gate(&store, &fingerprint, config.trust_mode) {
+                Gate::Refuse { .. } => {
+                    return Err(Failure::new(
+                        "untrusted",
+                        format!(
+                            "This sender is not in your trusted list (fingerprint {}). \
+                             Turn off “Only known senders” in Settings to accept new senders.",
+                            &trust::hex(&fingerprint)[..16]
+                        ),
+                    ))
+                }
+                Gate::Proceed { label, record } => (label, record),
+            };
+
+            let ui = events.clone();
+            let decide = move |offer: &Offer, present: u64| {
+                let (tx, rx) = std_mpsc::channel();
+                *answers.lock().unwrap() = Some(tx);
+                let _ = ui.send(UiEvent::Offer {
+                    entries: entries(offer),
+                    more: offer.files.len().saturating_sub(LISTED),
+                    files: offer.files.len(),
+                    total: offer.total_size(),
+                    present,
+                    sender,
+                    new_sender,
+                });
+                // The connection keeps being driven by other workers while this one waits.
+                let accepted =
+                    tokio::task::block_in_place(|| rx.recv_timeout(PROMPT_WAIT)).unwrap_or(false);
+                answers.lock().unwrap().take();
+                if accepted && new_sender {
+                    // Best-effort, like the CLI: a trust store write must not fail the transfer.
+                    let _ = remember_sender(&dir, fingerprint);
+                }
+                accepted
+            };
+
+            std::fs::create_dir_all(out_dir)
+                .map_err(|e| Failure::new("usage", format!("Cannot use that folder: {e}")))?;
+            let (tx, rx) = mpsc::unbounded_channel();
+            match forward(session::receive(&info, out_dir, decide, tx), rx, events).await? {
+                ReceiveResult::Rejected => Err(Failure::new("declined", "Declined.")),
+                ReceiveResult::Completed { offer, paths } => Ok(Received {
+                    files: offer.files.len(),
+                    bytes: offer.total_size(),
+                    paths: paths
+                        .iter()
+                        .take(LISTED)
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                }),
+                ReceiveResult::HashMismatch { name, .. } => Err(Failure::new(
+                    "mismatch",
+                    format!("“{name}” arrived damaged (hash mismatch) and was discarded."),
+                )),
+            }
+        })
+        .await
+}
+
+/// Accept or decline the offer the page is showing.
+#[tauri::command]
+fn answer(accept: bool, transfer: State<'_, Transfer>) {
+    transfer.answer(accept);
+}
+
+/// Abandon the running transfer. Partial received data stays for a resume.
+#[tauri::command]
+fn cancel(transfer: State<'_, Transfer>) {
+    transfer.cancel();
+}
+
+fn entries(offer: &Offer) -> Vec<Entry> {
+    offer
+        .files
+        .iter()
+        .take(LISTED)
+        .map(|f| Entry {
+            name: f.name.clone(),
+            size: f.size,
+        })
+        .collect()
+}
+
+fn remember_sender(dir: &Path, fingerprint: [u8; 32]) -> anyhow::Result<()> {
+    let mut store = TrustStore::load(dir)?;
+    if store.record_tofu(
+        fingerprint,
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    ) {
+        store.save(dir)?;
+    }
+    Ok(())
+}
+
+/// Run `session`, passing its events on to the page; progress is throttled.
+async fn forward<T>(
+    session: impl Future<Output = std::result::Result<T, SessionError>>,
+    mut events: mpsc::UnboundedReceiver<TransferEvent>,
+    ui: &Channel<UiEvent>,
+) -> Result<T> {
+    let mut progress = Throttle::default();
+    tokio::pin!(session);
+    let result = loop {
+        tokio::select! {
+            result = &mut session => break result,
+            Some(event) = events.recv() => pass_on(event, ui, &mut progress),
+        }
+    };
+    while let Ok(event) = events.try_recv() {
+        pass_on(event, ui, &mut progress);
+    }
+    progress.flush(ui);
+    Ok(result?)
+}
+
+fn pass_on(event: TransferEvent, ui: &Channel<UiEvent>, progress: &mut Throttle) {
+    let event = match event {
+        TransferEvent::Progress(done) => return progress.offer(done, ui),
+        TransferEvent::Code(code) => UiEvent::Code { code },
+        TransferEvent::WaitingForReceiver => UiEvent::Waiting,
+        TransferEvent::PeerAuthenticated => UiEvent::PeerAuthenticated,
+        TransferEvent::Connected => UiEvent::Connected,
+        TransferEvent::Path { direct } => UiEvent::Path { direct },
+        // The app neither sends by key nor uses direct mode.
+        TransferEvent::Key(_)
+        | TransferEvent::Listening { .. }
+        | TransferEvent::PeerFingerprint(_) => return,
+    };
+    let _ = ui.send(event);
+}
+
+#[derive(Default)]
+struct Throttle {
+    last: Option<Instant>,
+    pending: Option<u64>,
+}
+
+impl Throttle {
+    fn offer(&mut self, done: u64, ui: &Channel<UiEvent>) {
+        if self.last.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+            self.pending = Some(done);
+            return;
+        }
+        self.last = Some(Instant::now());
+        self.pending = None;
+        let _ = ui.send(UiEvent::Progress { done });
+    }
+
+    fn flush(&mut self, ui: &Channel<UiEvent>) {
+        if let Some(done) = self.pending.take() {
+            let _ = ui.send(UiEvent::Progress { done });
+        }
+    }
+}
+
+// ---- what was dropped -------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    path: String,
+    name: String,
+    is_dir: bool,
+    files: u64,
+    bytes: u64,
+}
+
+/// Name, size and file count of dropped or picked paths, without hashing them. Anything that is
+/// neither a regular file nor a directory is left out, as `send` would skip it.
+#[tauri::command]
+async fn inspect(paths: Vec<PathBuf>) -> Vec<Item> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let meta = std::fs::symlink_metadata(&path).ok()?;
+                let (files, bytes) = if meta.is_file() {
+                    (1, meta.len())
+                } else if meta.is_dir() {
+                    tally(&path)
+                } else {
+                    return None;
+                };
+                Some(Item {
+                    name: path.file_name()?.to_string_lossy().into_owned(),
+                    path: path.to_string_lossy().into_owned(),
+                    is_dir: meta.is_dir(),
+                    files,
+                    bytes,
+                })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn tally(dir: &Path) -> (u64, u64) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    read.flatten()
+        .fold((0, 0), |(files, bytes), entry| match entry.file_type() {
+            Ok(t) if t.is_file() => (files + 1, bytes + entry.metadata().map_or(0, |m| m.len())),
+            Ok(t) if t.is_dir() => {
+                let (f, b) = tally(&entry.path());
+                (files + f, bytes + b)
+            }
+            _ => (files, bytes),
+        })
+}
+
+// ---- settings ---------------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    relay_url: String,
+    discovery_url: String,
+    strict: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    settings: Settings,
+    /// A `KEYP_*` variable overrides what is saved.
+    env_override: bool,
+    fingerprint: String,
+    download_dir: String,
+}
+
+/// The `config.toml` shape `keyp_cli::config::Config` reads.
+#[derive(Serialize)]
+struct ConfigFile<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery_url: Option<&'a str>,
+    trust_mode: &'static str,
+}
+
+#[tauri::command]
+fn get_settings() -> Result<SettingsView> {
+    let config = load_config()?;
+    let env_set = |name| std::env::var(name).is_ok_and(|v| !v.is_empty());
+    Ok(SettingsView {
+        settings: Settings {
+            relay_url: config.relay_url().unwrap_or_default(),
+            discovery_url: config.discovery_url().unwrap_or_default(),
+            strict: config.trust_mode == TrustMode::Strict,
+        },
+        env_override: env_set("KEYP_RELAY_URL") || env_set("KEYP_DISCOVERY_URL"),
+        fingerprint: keyp_cli::identity_store::load_or_generate()?.fingerprint(),
+        download_dir: download_dir().display().to_string(),
+    })
+}
+
+#[tauri::command]
+fn save_settings(settings: Settings) -> Result<()> {
+    fn non_empty(s: &str) -> Option<&str> {
+        Some(s.trim()).filter(|s| !s.is_empty())
+    }
+    let file = ConfigFile {
+        relay_url: non_empty(&settings.relay_url),
+        discovery_url: non_empty(&settings.discovery_url),
+        trust_mode: if settings.strict { "strict" } else { "tofu" },
+    };
+    let text = toml::to_string(&file).map_err(anyhow::Error::from)?;
+    let dir = keyp_cli::paths::config_dir()?;
+    std::fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
+    std::fs::write(dir.join("config.toml"), text).map_err(anyhow::Error::from)?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct CheckView {
+    name: &'static str,
+    ok: bool,
+    detail: String,
+}
+
+/// Run the `keyp doctor` checks against the saved settings.
+#[tauri::command]
+async fn check_connection() -> Vec<CheckView> {
+    use keyp_cli::doctor::Status;
+    keyp_cli::doctor::run()
+        .await
+        .checks
+        .into_iter()
+        .filter(|c| !matches!(c.status, Status::Skip(_)))
+        .map(|c| match c.status {
+            Status::Fail(reason) => CheckView {
+                name: c.name,
+                ok: false,
+                detail: reason,
+            },
+            _ => CheckView {
+                name: c.name,
+                ok: true,
+                detail: c.detail,
+            },
+        })
+        .collect()
+}
+
+/// Show a received file or folder in the file manager.
+#[tauri::command]
+fn reveal(path: PathBuf) -> Result<()> {
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| Failure::new("other", e.to_string()))
+}
+
+fn load_config() -> Result<Config> {
+    let dir = keyp_cli::paths::config_dir()?;
+    Config::load(&dir).map_err(|e| Failure::new("config", format!("{e:#}")))
+}
+
+fn download_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|u| u.download_dir().map(Path::to_path_buf))
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(Transfer::default())
+        .invoke_handler(tauri::generate_handler![
+            send,
+            receive,
+            answer,
+            cancel,
+            inspect,
+            get_settings,
+            save_settings,
+            check_connection,
+            reveal
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running keyp");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::ipc::InvokeResponseBody;
+
+    /// A page stand-in: collects events as JSON and hands each to `react`.
+    fn page(
+        react: impl Fn(&serde_json::Value) + Send + Sync + 'static,
+    ) -> (Channel<UiEvent>, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let channel = Channel::new(move |body| {
+            if let InvokeResponseBody::Json(json) = body {
+                let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+                react(&event);
+                log.lock().unwrap().push(event);
+            }
+            Ok(())
+        });
+        (channel, seen)
+    }
+
+    fn types(events: &Mutex<Vec<serde_json::Value>>) -> Vec<String> {
+        let mut types: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e["type"].as_str().unwrap().to_string())
+            .collect();
+        types.dedup();
+        types
+    }
+
+    /// Send by code in the background; returns the send task and the code once it is out.
+    async fn start_send(
+        paths: Vec<PathBuf>,
+    ) -> (
+        tokio::task::JoinHandle<Result<Sent>>,
+        String,
+        Arc<Transfer>,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let (code_tx, code_rx) = std_mpsc::channel();
+        let (events, seen) = page(move |e| {
+            if e["type"] == "code" {
+                let _ = code_tx.send(e["code"].as_str().unwrap().to_string());
+            }
+        });
+        let transfer = Arc::new(Transfer::default());
+        let t = transfer.clone();
+        let task = tokio::spawn(async move { send_by_code(paths, &events, &t).await });
+        let code =
+            tokio::task::spawn_blocking(move || code_rx.recv_timeout(Duration::from_secs(20)))
+                .await
+                .unwrap()
+                .expect("the sender printed no code");
+        (task, code, transfer, seen)
+    }
+
+    // One test, because the endpoints and config dir are process-wide environment variables.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_window_backend_sends_receives_declines_and_cancels() {
+        let relay_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = keyp_relay_server::run(relay_socket).await;
+        });
+        let identity = keyp_identity::Identity::generate().unwrap();
+        let discovery =
+            keyp_transport::Server::bind_public("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let discovery_addr = discovery.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = keyp_discovery_server::run(discovery).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("KEYP_CONFIG_DIR", dir.path().join("config"));
+        std::env::set_var("KEYP_RELAY_URL", relay_addr.to_string());
+        std::env::set_var("KEYP_DISCOVERY_URL", discovery_addr.to_string());
+
+        let folder = dir.path().join("src/album");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"hello").unwrap();
+        std::fs::write(folder.join("sub/b.bin"), vec![7u8; 300_000]).unwrap();
+        let single = dir.path().join("src/note.md");
+        std::fs::write(&single, b"# note").unwrap();
+
+        // 1. Accepted: a folder and a file arrive intact.
+        let (send, code, _, sent_events) = start_send(vec![folder.clone(), single.clone()]).await;
+        let receiver = Arc::new(Transfer::default());
+        let answering = receiver.clone();
+        let (events, recv_events) = page(move |e| {
+            if e["type"] == "offer" {
+                assert_eq!(e["files"], 3);
+                assert_eq!(e["newSender"], true);
+                answering.answer(true);
+            }
+        });
+        let out = dir.path().join("out1");
+        let received = receive_into(&code, &out, &events, &receiver).await.unwrap();
+        let sent = send.await.unwrap().unwrap();
+        assert_eq!((received.files, sent.files), (3, 3));
+        assert_eq!(received.bytes, 300_000 + 5 + 6);
+        assert_eq!(
+            std::fs::read(out.join("album/sub/b.bin")).unwrap(),
+            vec![7u8; 300_000]
+        );
+        assert_eq!(std::fs::read(out.join("note.md")).unwrap(), b"# note");
+        let sent_types = types(&sent_events);
+        for t in [
+            "prepared",
+            "code",
+            "waiting",
+            "peerAuthenticated",
+            "connected",
+            "progress",
+        ] {
+            assert!(
+                sent_types.contains(&t.to_string()),
+                "sender missing {t}: {sent_types:?}"
+            );
+        }
+        let recv_types = types(&recv_events);
+        for t in ["connected", "offer", "progress"] {
+            assert!(
+                recv_types.contains(&t.to_string()),
+                "receiver missing {t}: {recv_types:?}"
+            );
+        }
+        let last = recv_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "progress")
+            .cloned();
+        assert_eq!(
+            last.unwrap()["done"],
+            300_011,
+            "the final progress is flushed"
+        );
+
+        // 2. Declined: the sender is told, nothing is written; the sender is now known.
+        let (send, code, _, _) = start_send(vec![single.clone()]).await;
+        let receiver = Arc::new(Transfer::default());
+        let answering = receiver.clone();
+        let (events, _) = page(move |e| {
+            if e["type"] == "offer" {
+                assert_eq!(e["newSender"], false, "accepted senders are remembered");
+                answering.answer(false);
+            }
+        });
+        let out = dir.path().join("out2");
+        let declined = receive_into(&code, &out, &events, &receiver)
+            .await
+            .unwrap_err();
+        assert_eq!(declined.kind, "declined");
+        assert_eq!(send.await.unwrap().unwrap_err().kind, "declined");
+        assert!(!out.join("note.md").exists());
+
+        // 3. Cancelled while waiting for a receiver.
+        let (send, _code, sender, _) = start_send(vec![single.clone()]).await;
+        sender.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.unwrap_err().kind, "cancelled");
+
+        // 4. Cancelled while the offer is on screen: the blocked decision is released.
+        let (send, code, _, _) = start_send(vec![single.clone()]).await;
+        let receiver = Arc::new(Transfer::default());
+        let cancelling = receiver.clone();
+        let (events, _) = page(move |e| {
+            if e["type"] == "offer" {
+                let r = cancelling.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    r.cancel();
+                });
+            }
+        });
+        let out = dir.path().join("out4");
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            receive_into(&code, &out, &events, &receiver),
+        )
+        .await
+        .expect("cancel must release a pending offer");
+        assert!(matches!(result.unwrap_err().kind, "cancelled" | "declined"));
+        let _ = tokio::time::timeout(Duration::from_secs(15), send).await;
+
+        // 5. Only one transfer at a time.
+        let (send, _code, sender, _) = start_send(vec![single.clone()]).await;
+        let (events, _) = page(|_| {});
+        let busy = send_by_code(vec![single.clone()], &events, &sender)
+            .await
+            .unwrap_err();
+        assert_eq!(busy.kind, "busy");
+        sender.cancel();
+        let _ = send.await;
+    }
+}
