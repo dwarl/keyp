@@ -1,46 +1,27 @@
-//! The `keyp` command-line entry point: `keygen`, `send`, `recv`.
+//! The `keyp` command-line entry point: `keygen`, `send`, `recv`, `doctor`, `trust`, `config`.
 //!
-//! Glue: loads the local identity, then either transfers directly by address (S1 dev path) or
-//! connects by key through the relay + discovery servers (S2). End-to-end behaviour is covered by
-//! the integration test; building blocks are unit-tested in their own crates.
+//! A terminal frontend over [`keyp_cli::session`]: it prints the session's events, draws the
+//! progress bar, asks before accepting an offer, and maps outcomes to exit codes. End-to-end
+//! behaviour is covered by the integration tests; building blocks are unit-tested in their crates.
 
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use keyp_cli::identity_store::load_or_generate;
-use keyp_cli::mailbox;
-use keyp_core::{
-    prepare, receive_files, send_files, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome,
-    Source,
-};
-use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
-use keyp_transport::{connect, connect_on, Connection, Server};
-use keyp_wire::discovery::{
-    decode_response, encode_request, record_signing_bytes, unpublish_signing_bytes,
-    DiscoveryRequest, DiscoveryResponse, Record, SignedRecord, DISCOVERY_VERSION,
-};
-use keyp_wire::mailbox::ConnectInfo;
-use keyp_wire::relay::Role;
-use keyp_wire::ticket::{Ticket, TICKET_VERSION};
+use keyp_cli::session::{self, SessionError, TransferEvent};
+use keyp_core::{prepare, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome, Source};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
-/// How long a published record stays valid (seconds); within the discovery server's max TTL.
-const RECORD_TTL_SECS: u64 = 600;
-const DISCOVERY_LIMIT: usize = 64 * 1024;
-/// How long `send` waits for a receiver once the key or code is out.
-const RECEIVER_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// How long the receiver has to answer the accept prompt.
 const PROMPT_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// How many entries of a multi-file offer or result are listed before summarising.
 const LISTED: usize = 10;
-/// How long the receiver waits for the sender's graceful close before tearing down anyway (B10).
-const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(name = "keyp", about = "Secure 1:1 P2P file transfer by key", version)]
@@ -134,7 +115,8 @@ impl CliError {
 
     fn report(&self) {
         let msg = match self {
-            CliError::Usage(m) => format!("usage: {m}"),
+            // May quote a peer-supplied name (e.g. a destination that already exists).
+            CliError::Usage(m) => format!("usage: {}", display_safe(m)),
             CliError::Network(e) => format!("network error: {}", display_safe(&format!("{e:#}"))),
             CliError::Verification => {
                 "integrity check failed: the received file did not match its hash".to_string()
@@ -153,19 +135,20 @@ impl From<anyhow::Error> for CliError {
     }
 }
 
+impl From<SessionError> for CliError {
+    fn from(e: SessionError) -> Self {
+        match e {
+            SessionError::Usage(m) => CliError::Usage(m),
+            SessionError::Network(e) => CliError::Network(e),
+            SessionError::NotFound => CliError::NotFound,
+            SessionError::Other(e) => CliError::Other(e),
+        }
+    }
+}
+
 impl From<CoreError> for CliError {
     fn from(e: CoreError) -> Self {
-        match e {
-            // A failure once bytes are flowing is, to a calling script, a network failure.
-            CoreError::Io(_) | CoreError::Protocol(_) | CoreError::IncompatibleVersion(_) => {
-                CliError::Network(anyhow::Error::new(e))
-            }
-            CoreError::PeerReported(_) => CliError::Other(anyhow::Error::new(e)),
-            CoreError::DestinationExists(_)
-            | CoreError::Busy(_)
-            | CoreError::UnsafeStaging(_)
-            | CoreError::Source(_) => CliError::Usage(display_safe(&e.to_string())),
-        }
+        CliError::from(SessionError::from(e))
     }
 }
 
@@ -180,11 +163,7 @@ async fn main() {
             code,
         } => match prepare_source(&paths).await {
             Err(e) => Err(e),
-            Ok(source) => match (listen, code) {
-                (Some(addr), _) => send_direct(source, addr).await,
-                (None, true) => send_by_code(source).await,
-                (None, false) => send_by_key(source).await,
-            },
+            Ok(source) => send(&source, listen, code).await,
         },
         Command::Recv {
             ticket,
@@ -193,14 +172,8 @@ async fn main() {
             yes,
             strict,
         } => match (connect, ticket) {
-            (Some(addr), _) => recv_direct(addr, out, yes).await,
-            (None, Some(input)) => {
-                if input.starts_with("kp_") {
-                    recv_by_key(input, out, yes, strict).await
-                } else {
-                    recv_by_code(input, out, yes, strict).await
-                }
-            }
+            (Some(addr), _) => recv_direct(addr, &out, yes).await,
+            (None, Some(input)) => recv(&input, &out, yes, strict).await,
             (None, None) => Err(CliError::Usage(
                 "provide a kp_ key, or use --connect <addr> for direct mode".to_string(),
             )),
@@ -310,25 +283,83 @@ fn print_endpoint(field: &str, env_name: &str, config_value: Option<&str>) {
     }
 }
 
-// ---- progress bar helpers ----------------------------------------------------------------------
+// ---- running a session -------------------------------------------------------------------------
 
-/// A handle shared between the transfer task and the path watcher: the active progress bar.
-type BarSlot = Arc<StdMutex<Option<indicatif::ProgressBar>>>;
-
-/// Create a byte-level progress bar showing transferred/total, speed, ETA, and a trailing message.
-fn progress_bar(total: u64) -> indicatif::ProgressBar {
-    let pb = indicatif::ProgressBar::new(total);
-    pb.set_style(
-        indicatif::ProgressStyle::with_template(
-            "{bar:30} {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}",
-        )
-        .expect("valid template")
-        .progress_chars("=>-"),
-    );
-    pb
+/// Run `session` to completion, handing each of its events to `show` as it arrives.
+async fn drive<T>(
+    session: impl std::future::Future<Output = std::result::Result<T, SessionError>>,
+    mut events: UnboundedReceiver<TransferEvent>,
+    mut show: impl FnMut(TransferEvent),
+) -> std::result::Result<T, CliError> {
+    tokio::pin!(session);
+    let result = loop {
+        tokio::select! {
+            result = &mut session => break result,
+            Some(event) = events.recv() => show(event),
+        }
+    };
+    while let Ok(event) = events.try_recv() {
+        show(event);
+    }
+    result.map_err(CliError::from)
 }
 
-// ---- by key (S2) -------------------------------------------------------------------------------
+/// The progress bar, created when the bytes start to flow, and the latest path label.
+#[derive(Default)]
+struct Bar {
+    bar: Option<indicatif::ProgressBar>,
+    path: Option<&'static str>,
+}
+
+impl Bar {
+    /// Show transferred/total, speed, ETA, and the path label.
+    fn start(&mut self, total: u64) {
+        let pb = indicatif::ProgressBar::new(total);
+        pb.set_style(
+            indicatif::ProgressStyle::with_template(
+                "{bar:30} {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}",
+            )
+            .expect("valid template")
+            .progress_chars("=>-"),
+        );
+        if let Some(label) = self.path {
+            pb.set_message(label);
+        }
+        self.bar = Some(pb);
+    }
+
+    fn set_path(&mut self, direct: bool) {
+        let label = if direct {
+            "path: direct"
+        } else {
+            "path: relayed"
+        };
+        self.path = Some(label);
+        if let Some(pb) = &self.bar {
+            pb.set_message(label);
+        }
+    }
+
+    fn set_position(&self, n: u64) {
+        if let Some(pb) = &self.bar {
+            pb.set_position(n);
+        }
+    }
+
+    fn finish(&self) {
+        if let Some(pb) = &self.bar {
+            pb.finish_with_message("done");
+        }
+    }
+
+    fn clear(&self) {
+        if let Some(pb) = &self.bar {
+            pb.finish_and_clear();
+        }
+    }
+}
+
+// ---- send --------------------------------------------------------------------------------------
 
 /// Collect and hash what is to be sent, reporting anything that will be left out.
 async fn prepare_source(paths: &[PathBuf]) -> std::result::Result<Source, CliError> {
@@ -349,486 +380,245 @@ async fn prepare_source(paths: &[PathBuf]) -> std::result::Result<Source, CliErr
     Ok(source)
 }
 
-/// Poll the active transport path every 300 ms and update the progress bar's trailing message.
-/// Runs until aborted by the caller.
-fn spawn_path_watcher(magic: Arc<MagicSocket>, bar: BarSlot) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let label = if magic.active_direct().is_some() {
-                "path: direct"
-            } else {
-                "path: relayed"
-            };
-            if let Some(pb) = bar.lock().unwrap().as_ref() {
-                pb.set_message(label);
+/// Send by key (the default), by short code, or directly to whoever connects to `listen`.
+async fn send(
+    source: &Source,
+    listen: Option<SocketAddr>,
+    code: bool,
+) -> std::result::Result<(), CliError> {
+    let (events, rx) = unbounded_channel();
+    let total = source.offer().total_size();
+    match (listen, code) {
+        (Some(addr), _) => {
+            let mut view = Sending::new(total, "waiting for the receiver to connect...");
+            let outcome = drive(session::send_direct(source, addr, events), rx, |e| {
+                view.show(e)
+            })
+            .await?;
+            view.finish(outcome)
+        }
+        (None, true) => {
+            let config = load_config()?;
+            let mut view = Sending::new(
+                total,
+                "waiting for the receiver — the code expires in 10 minutes...",
+            );
+            let outcome = drive(session::send_by_code(source, &config, events), rx, |e| {
+                view.show(e)
+            })
+            .await?;
+            view.finish(outcome)
+        }
+        (None, false) => {
+            let config = load_config()?;
+            let mut view = Sending::new(
+                total,
+                "waiting for the receiver — keep this running until the transfer completes...",
+            );
+            let outcome = drive(session::send_by_key(source, &config, events), rx, |e| {
+                view.show(e)
+            })
+            .await?;
+            view.finish(outcome)
+        }
+    }
+}
+
+/// How a send shows its session's events.
+struct Sending {
+    total: u64,
+    waiting: &'static str,
+    bar: Bar,
+}
+
+impl Sending {
+    fn new(total: u64, waiting: &'static str) -> Self {
+        Self {
+            total,
+            waiting,
+            bar: Bar::default(),
+        }
+    }
+
+    fn show(&mut self, event: TransferEvent) {
+        match event {
+            TransferEvent::Listening { addr, fingerprint } => {
+                println!("listening on {addr}");
+                println!("your fingerprint: {fingerprint}");
+            }
+            TransferEvent::Key(key) => println!("key: {key}"),
+            TransferEvent::Code(code) => {
+                println!("code: {code}");
+                println!("on the other machine: keyp recv {code}");
+            }
+            TransferEvent::WaitingForReceiver => println!("{}", self.waiting),
+            TransferEvent::PeerAuthenticated => {
+                println!("receiver authenticated; transferring...")
+            }
+            TransferEvent::Connected => self.bar.start(self.total),
+            TransferEvent::Path { direct } => self.bar.set_path(direct),
+            TransferEvent::Progress(n) => self.bar.set_position(n),
+            TransferEvent::PeerFingerprint(_) => {}
+        }
+    }
+
+    fn finish(&self, outcome: SendOutcome) -> std::result::Result<(), CliError> {
+        match outcome {
+            SendOutcome::Completed => {
+                self.bar.finish();
+                Ok(())
+            }
+            SendOutcome::Declined => {
+                self.bar.clear();
+                Err(CliError::Declined)
             }
         }
-    })
-}
-
-async fn send_by_key(source: Source) -> std::result::Result<(), CliError> {
-    let identity = load_or_generate()?;
-    let config = load_config()?;
-    let relay_url = config
-        .relay_url()
-        .map_err(|e| CliError::Usage(e.to_string()))?;
-    let discovery_addr = resolve(
-        &config
-            .discovery_url()
-            .map_err(|e| CliError::Usage(e.to_string()))?,
-    )
-    .await
-    .map_err(CliError::Network)?;
-    let relay_addr = resolve(&relay_url).await.map_err(CliError::Network)?;
-
-    let mut session_id = [0u8; 16];
-    getrandom::getrandom(&mut session_id)
-        .map_err(|e| anyhow::anyhow!("generating a session id: {e}"))?;
-
-    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
-        .await
-        .map_err(CliError::Network)?;
-    let server = Server::bind_on(magic.clone(), &identity)?;
-
-    let now = now_unix()?;
-    let record = Record {
-        id_fingerprint: identity.id_fingerprint(),
-        session_id,
-        relay_addr: relay_url,
-        issued_at: now,
-        expires_at: now + RECORD_TTL_SECS,
-    };
-    let signed = SignedRecord {
-        sig: identity.sign(&record_signing_bytes(&record))?,
-        signing_key: identity.verifying_key(),
-        record,
-    };
-    match discovery_request(discovery_addr, DiscoveryRequest::Publish { record: signed })
-        .await
-        .map_err(CliError::Network)?
-    {
-        DiscoveryResponse::PublishOk => {}
-        other => {
-            return Err(CliError::Other(anyhow::anyhow!(
-                "discovery rejected publish: {other:?}"
-            )))
-        }
-    }
-
-    let ticket = Ticket {
-        version: TICKET_VERSION,
-        id_fingerprint: identity.id_fingerprint(),
-        session_id,
-        content_hash: None,
-    }
-    .encode()?;
-    println!("key: {ticket}");
-    println!("waiting for the receiver — keep this running until the transfer completes...");
-
-    // Run the transfer, then ALWAYS unpublish (single-use) regardless of how it ended, so the
-    // key can't be resolved again while it points at a finished/closed session (B20).
-    let outcome = serve_one_transfer(&server, magic.clone(), &source).await;
-
-    let sig = identity.sign(&unpublish_signing_bytes(
-        &identity.id_fingerprint(),
-        &session_id,
-    ))?;
-    let _ = discovery_request(
-        discovery_addr,
-        DiscoveryRequest::Unpublish {
-            id_fingerprint: identity.id_fingerprint(),
-            session_id,
-            sig,
-        },
-    )
-    .await;
-
-    outcome
-}
-
-/// Accept one connection on `server` and send `path` over it with a progress bar + path watcher.
-async fn serve_one_transfer(
-    server: &Server,
-    magic: Arc<MagicSocket>,
-    source: &Source,
-) -> std::result::Result<(), CliError> {
-    let connection = accept_receiver(server, RECEIVER_WAIT).await?;
-
-    let total = source.offer().total_size();
-    let bar: BarSlot = Arc::new(StdMutex::new(Some(progress_bar(total))));
-    // ProgressBar is Arc-backed; this clone is a second handle to the same bar (one for the
-    // watcher slot, one for the send closure).
-    let pb = bar.lock().unwrap().clone().unwrap();
-    let watcher = spawn_path_watcher(magic, bar.clone());
-    let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
-    let outcome = send_files(&mut tx, &mut rx, source, |n| pb.set_position(n)).await;
-    watcher.abort();
-    // Close on every outcome: a receiver that refused or failed is waiting for this, so that what
-    // it told us is delivered before either side tears down (B10, B27).
-    connection.close();
-    let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
-    finish_send(outcome?, &pb)
-}
-
-/// Wait up to `wait` for the receiver to connect.
-async fn accept_receiver(
-    server: &Server,
-    wait: std::time::Duration,
-) -> std::result::Result<Connection, CliError> {
-    tokio::time::timeout(wait, server.accept())
-        .await
-        .map_err(|_| {
-            CliError::Network(anyhow::anyhow!(
-                "no receiver connected in time; run send again"
-            ))
-        })?
-        .map_err(CliError::Network)
-}
-
-fn finish_send(
-    outcome: SendOutcome,
-    pb: &indicatif::ProgressBar,
-) -> std::result::Result<(), CliError> {
-    match outcome {
-        SendOutcome::Completed => {
-            pb.finish_with_message("done");
-            Ok(())
-        }
-        SendOutcome::Declined => {
-            pb.finish_and_clear();
-            Err(CliError::Declined)
-        }
     }
 }
 
-/// Send by short code (S5): claim a mailbox slot, hand out the speakable code, run the PAKE
-/// handshake to deliver the sealed connection info, then serve the transfer like by-key mode.
-/// Nothing is published to discovery — the receiver gets everything via the mailbox.
-async fn send_by_code(source: Source) -> std::result::Result<(), CliError> {
-    let identity = load_or_generate()?;
-    let config = load_config()?;
-    let relay_url = config
-        .relay_url()
-        .map_err(|e| CliError::Usage(e.to_string()))?;
-    let discovery_addr = resolve(
-        &config
-            .discovery_url()
-            .map_err(|e| CliError::Usage(e.to_string()))?,
-    )
-    .await
-    .map_err(CliError::Network)?;
-    let relay_addr = resolve(&relay_url).await.map_err(CliError::Network)?;
+// ---- receive -----------------------------------------------------------------------------------
 
-    let mut session_id = [0u8; 16];
-    getrandom::getrandom(&mut session_id)
-        .map_err(|e| anyhow::anyhow!("generating a session id: {e}"))?;
-
-    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
-        .await
-        .map_err(CliError::Network)?;
-    let server = Server::bind_on(magic.clone(), &identity)?;
-
-    let handshake = mailbox::sender_claim(discovery_addr)
-        .await
-        .map_err(CliError::Network)?;
-    println!("code: {}", handshake.code);
-    println!("on the other machine: keyp recv {}", handshake.code);
-    println!("waiting for the receiver — the code expires in 10 minutes...");
-
-    // PAKE + key confirmation + sealed connection info. The session_id is revealed only to the
-    // peer that proved knowledge of the code (closes B1).
-    let info = ConnectInfo {
-        id_fingerprint: identity.id_fingerprint(),
-        session_id,
-        relay_addr: relay_url,
-    };
-    handshake.finish(&info).await.map_err(CliError::Other)?;
-    println!("receiver authenticated; transferring...");
-
-    serve_one_transfer(&server, magic, &source).await
-}
-
-async fn recv_by_key(
-    ticket_str: String,
-    out: PathBuf,
+/// Receive by `kp_…` key or short code: find the sender, vet it against the trust store, then
+/// connect and receive.
+async fn recv(
+    input: &str,
+    out: &Path,
     yes: bool,
     strict: bool,
 ) -> std::result::Result<(), CliError> {
-    let ticket = Ticket::decode(&ticket_str)
-        .context("invalid key")
-        .map_err(CliError::Other)?;
     let config = load_config()?;
-    let discovery_addr = resolve(
-        &config
-            .discovery_url()
-            .map_err(|e| CliError::Usage(e.to_string()))?,
-    )
-    .await
-    .map_err(CliError::Network)?;
-
-    let signed = match discovery_request(
-        discovery_addr,
-        DiscoveryRequest::Resolve {
-            id_fingerprint: ticket.id_fingerprint,
-            session_id: ticket.session_id,
-        },
-    )
-    .await
-    .map_err(CliError::Network)?
-    {
-        DiscoveryResponse::Resolved { record } => record,
-        DiscoveryResponse::NotFound => return Err(CliError::NotFound),
-        other => {
-            return Err(CliError::Other(anyhow::anyhow!(
-                "discovery error: {other:?}"
-            )))
-        }
+    let info = if input.starts_with("kp_") {
+        session::locate_by_key(input, &config).await?
+    } else {
+        let info = session::locate_by_code(input, &config).await?;
+        println!("code accepted; sender authenticated");
+        info
     };
-
-    let (sender_label, record_fp) = trust_gate(ticket.id_fingerprint, strict, &config)?;
-    relay_receive(
-        &signed.record.relay_addr,
-        ticket.session_id,
-        ticket.id_fingerprint,
-        out,
-        yes,
-        sender_label,
-        record_fp,
-    )
-    .await
-}
-
-/// Receive by short code (S5): run the PAKE handshake against the mailbox to authenticate the
-/// sender and decrypt the connection info, then reuse the relay connect + receive path.
-async fn recv_by_code(
-    code_str: String,
-    out: PathBuf,
-    yes: bool,
-    strict: bool,
-) -> std::result::Result<(), CliError> {
-    let code = keyp_pake::Code::parse(&code_str).map_err(|_| {
-        CliError::Usage("not a kp_ key or a short code (<number>-word-word)".to_string())
-    })?;
-    let config = load_config()?;
-    let discovery_addr = resolve(
-        &config
-            .discovery_url()
-            .map_err(|e| CliError::Usage(e.to_string()))?,
-    )
-    .await
-    .map_err(CliError::Network)?;
-
-    let info = match mailbox::receiver_handshake(discovery_addr, &code).await {
-        Ok(info) => info,
-        Err(e) if e.downcast_ref::<mailbox::CodeNotFound>().is_some() => {
-            return Err(CliError::NotFound)
-        }
-        Err(e) => return Err(CliError::Other(e)),
-    };
-    println!("code accepted; sender authenticated");
-
     let (sender_label, record_fp) = trust_gate(info.id_fingerprint, strict, &config)?;
-    relay_receive(
-        &info.relay_addr,
-        info.session_id,
-        info.id_fingerprint,
-        out,
-        yes,
-        sender_label,
-        record_fp,
-    )
-    .await
+
+    let view = Receiving::default();
+    let decide = view.decider(out, yes, sender_label, record_fp);
+    let (events, rx) = unbounded_channel();
+    let result = drive(session::receive(&info, out, decide, events), rx, |e| {
+        view.show(e)
+    })
+    .await;
+    view.report(result)
 }
 
-/// Connect to the sender via the relay (with the S3 direct upgrade) pinning `id_fingerprint`,
-/// then receive one file into `out`.
-async fn relay_receive(
-    relay_addr_url: &str,
-    session_id: [u8; 16],
-    id_fingerprint: [u8; 32],
-    out: PathBuf,
-    yes: bool,
-    sender_label: String,
-    record_fp: Option<(PathBuf, [u8; 32])>,
-) -> std::result::Result<(), CliError> {
-    let relay_addr = resolve(relay_addr_url).await.map_err(CliError::Network)?;
-    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::B)
-        .await
-        .map_err(CliError::Network)?;
-    let connection = connect_on(magic.clone(), SYNTHETIC_PEER_ADDR, id_fingerprint)
-        .await
-        .context("connecting to the sender (identity mismatch or sender offline)")
-        .map_err(CliError::Network)?;
-    println!("connected to the sender (identity verified)");
-
-    let bar: BarSlot = Arc::new(StdMutex::new(None));
-    let watcher = spawn_path_watcher(magic.clone(), bar.clone());
-    let (mut tx, mut rx) = connection.open_bi().await.map_err(CliError::Network)?;
-    let result =
-        receive_and_report(&mut tx, &mut rx, &out, yes, bar, sender_label, record_fp).await;
-    watcher.abort();
-    await_sender_close(&connection, &mut tx, &result).await;
-    result
-}
-
-/// One discovery request/response over a fresh QUIC connection (TOFU — discovery is untrusted).
-async fn discovery_request(
-    addr: SocketAddr,
-    request: DiscoveryRequest,
-) -> Result<DiscoveryResponse> {
-    let connection = connect(addr).await.context("connecting to discovery")?;
-    let (mut tx, mut rx) = connection.open_bi().await?;
-    tx.write_all(&keyp_wire::frame(
-        keyp_wire::TAG_DISCOVERY,
-        DISCOVERY_VERSION,
-        &encode_request(&request)?,
-    ))
-    .await?;
-    tx.finish()?;
-    let bytes = rx.read_to_end(DISCOVERY_LIMIT).await?;
-    decode_response(&bytes)
-}
-
-// ---- direct (S1 dev/LAN) -----------------------------------------------------------------------
-
-async fn send_direct(source: Source, listen: SocketAddr) -> std::result::Result<(), CliError> {
-    let identity = load_or_generate()?;
-    let server = Server::bind(listen, &identity)?;
-    println!("listening on {}", server.local_addr()?);
-    println!("your fingerprint: {}", identity.fingerprint());
-    println!("waiting for the receiver to connect...");
-
-    let pb = progress_bar(source.offer().total_size());
-    let connection = server.accept().await.map_err(CliError::Network)?;
-    let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
-    let outcome = send_files(&mut tx, &mut rx, &source, |n| pb.set_position(n)).await;
-    connection.close();
-    let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
-    finish_send(outcome?, &pb)
-}
-
-async fn recv_direct(
-    addr: SocketAddr,
-    out: PathBuf,
-    yes: bool,
-) -> std::result::Result<(), CliError> {
-    let connection = connect(addr).await.map_err(CliError::Network)?;
-    match connection.peer_fingerprint() {
-        Some(fp) => println!("sender fingerprint: {fp}"),
-        None => println!("warning: sender presented no certificate"),
-    }
-    let (mut tx, mut rx) = connection.open_bi().await.map_err(CliError::Network)?;
-    let result = receive_and_report(
-        &mut tx,
-        &mut rx,
-        &out,
-        yes,
-        Arc::new(StdMutex::new(None)),
-        "direct connection".to_string(),
-        None,
+/// Dev/LAN mode: receive straight from a sender at `addr`.
+async fn recv_direct(addr: SocketAddr, out: &Path, yes: bool) -> std::result::Result<(), CliError> {
+    let view = Receiving::default();
+    let decide = view.decider(out, yes, "direct connection".to_string(), None);
+    let (events, rx) = unbounded_channel();
+    let result = drive(
+        session::receive_direct(addr, out, decide, events),
+        rx,
+        |e| view.show(e),
     )
     .await;
-    await_sender_close(&connection, &mut tx, &result).await;
-    result
+    view.report(result)
 }
 
-// ---- shared ------------------------------------------------------------------------------------
-
-/// When our last message is a verdict (done, refused, mismatch), wait for the sender to close so
-/// that it is delivered before our endpoint goes away (B10, B27).
-async fn await_sender_close(
-    connection: &Connection,
-    tx: &mut quinn::SendStream,
-    result: &std::result::Result<(), CliError>,
-) {
-    if matches!(result, Err(CliError::Network(_) | CliError::Other(_))) {
-        return;
-    }
-    let _ = tx.finish();
-    let _ = tokio::time::timeout(SHUTDOWN_GRACE, connection.closed()).await;
+/// What a receive shares between its accept prompt and its event display.
+#[derive(Default)]
+struct Receiving {
+    bar: Mutex<Bar>,
+    /// Where an accepted offer is staged, for the resume hint after a failure.
+    staged: Mutex<Option<PathBuf>>,
 }
 
-/// Receive a file, showing a progress bar after the offer is accepted.
-///
-/// The bar is lazily inserted into `bar` inside `decide` so the path watcher can update its
-/// message as soon as the bar exists, without a separate synchronisation mechanism.
-async fn receive_and_report(
-    tx: &mut quinn::SendStream,
-    rx: &mut quinn::RecvStream,
-    out: &std::path::Path,
-    yes: bool,
-    bar: BarSlot,
-    sender_label: String,
-    record_fp: Option<(PathBuf, [u8; 32])>,
-) -> std::result::Result<(), CliError> {
-    let bar_d = bar.clone();
-    let mut staged = None;
-    let decide = |offer: &Offer, present: u64| {
-        let accepted = accept_offer(offer, present, yes, &sender_label);
-        if accepted {
-            staged = Some(staging_dir(out, offer));
-            *bar_d.lock().unwrap() = Some(progress_bar(offer.total_size()));
-            if let Some((dir, fp)) = &record_fp {
-                if let Err(e) = remember_sender(dir, fp) {
-                    eprintln!("warning: could not update trust store: {e:#}");
+impl Receiving {
+    /// The accept decision: show the offer, ask unless `yes`, and on accept start the progress
+    /// bar and remember a first-seen sender (TOFU).
+    fn decider<'a>(
+        &'a self,
+        out: &'a Path,
+        yes: bool,
+        sender_label: String,
+        record_fp: Option<(PathBuf, [u8; 32])>,
+    ) -> impl FnOnce(&Offer, u64) -> bool + 'a {
+        move |offer: &Offer, present: u64| {
+            let accepted = accept_offer(offer, present, yes, &sender_label);
+            if accepted {
+                *self.staged.lock().unwrap() = Some(staging_dir(out, offer));
+                self.bar.lock().unwrap().start(offer.total_size());
+                if let Some((dir, fp)) = &record_fp {
+                    if let Err(e) = remember_sender(dir, fp) {
+                        eprintln!("warning: could not update trust store: {e:#}");
+                    }
                 }
             }
+            accepted
         }
-        accepted
-    };
-    let bar_p = bar.clone();
-    let on_progress = move |n: u64| {
-        if let Some(pb) = bar_p.lock().unwrap().as_ref() {
-            pb.set_position(n);
-        }
-    };
+    }
 
-    let result = receive_files(tx, rx, out, decide, on_progress).await;
-    // After a failure, say what is left on disk and how to use it.
-    if !matches!(result, Ok(ReceiveResult::Completed { .. })) {
-        if let Some(dir) = staged.filter(|dir| dir.join("data").is_dir()) {
-            eprintln!(
-                "partial data kept in {} for a day; run the transfer again with the same --out to resume",
-                display_safe(&dir.display().to_string())
-            );
+    fn show(&self, event: TransferEvent) {
+        match event {
+            TransferEvent::Connected => println!("connected to the sender (identity verified)"),
+            TransferEvent::PeerFingerprint(Some(fp)) => println!("sender fingerprint: {fp}"),
+            TransferEvent::PeerFingerprint(None) => {
+                println!("warning: sender presented no certificate")
+            }
+            TransferEvent::Path { direct } => self.bar.lock().unwrap().set_path(direct),
+            TransferEvent::Progress(n) => self.bar.lock().unwrap().set_position(n),
+            TransferEvent::Listening { .. }
+            | TransferEvent::Key(_)
+            | TransferEvent::Code(_)
+            | TransferEvent::WaitingForReceiver
+            | TransferEvent::PeerAuthenticated => {}
         }
     }
-    let result = result?;
-    if let Some(pb) = bar.lock().unwrap().as_ref() {
-        pb.finish_with_message("done");
+
+    /// Print how the receive ended and map it to the exit status.
+    fn report(
+        &self,
+        result: std::result::Result<ReceiveResult, CliError>,
+    ) -> std::result::Result<(), CliError> {
+        // After a failure, say what is left on disk and how to use it.
+        if !matches!(result, Ok(ReceiveResult::Completed { .. })) {
+            let staged = self.staged.lock().unwrap().take();
+            if let Some(dir) = staged.filter(|dir| dir.join("data").is_dir()) {
+                eprintln!(
+                    "partial data kept in {} for a day; run the transfer again with the same --out to resume",
+                    display_safe(&dir.display().to_string())
+                );
+            }
+        }
+        let result = result?;
+        self.bar.lock().unwrap().finish();
+        match result {
+            ReceiveResult::Rejected => {
+                println!("declined.");
+                Err(CliError::Declined)
+            }
+            ReceiveResult::Completed { offer, paths } => {
+                match offer.files.as_slice() {
+                    [file] => println!(
+                        "received {} ({} bytes) [verified]",
+                        display_safe(&file.name),
+                        file.size
+                    ),
+                    files => println!(
+                        "received {} files ({} bytes) [verified]",
+                        files.len(),
+                        offer.total_size()
+                    ),
+                }
+                for path in paths.iter().take(LISTED) {
+                    println!("saved to {}", display_safe(&path.display().to_string()));
+                }
+                if paths.len() > LISTED {
+                    println!("... and {} more", paths.len() - LISTED);
+                }
+                Ok(())
+            }
+            ReceiveResult::HashMismatch { name, .. } => {
+                println!("received {} [MISMATCH] — discarded", display_safe(&name));
+                Err(CliError::Verification)
+            }
+        }
     }
-    match result {
-        ReceiveResult::Rejected => {
-            println!("declined.");
-            return Err(CliError::Declined);
-        }
-        ReceiveResult::Completed { offer, paths } => {
-            match offer.files.as_slice() {
-                [file] => println!(
-                    "received {} ({} bytes) [verified]",
-                    display_safe(&file.name),
-                    file.size
-                ),
-                files => println!(
-                    "received {} files ({} bytes) [verified]",
-                    files.len(),
-                    offer.total_size()
-                ),
-            }
-            for path in paths.iter().take(LISTED) {
-                println!("saved to {}", display_safe(&path.display().to_string()));
-            }
-            if paths.len() > LISTED {
-                println!("... and {} more", paths.len() - LISTED);
-            }
-        }
-        ReceiveResult::HashMismatch { name, .. } => {
-            println!("received {} [MISMATCH] — discarded", display_safe(&name));
-            return Err(CliError::Verification);
-        }
-    }
-    Ok(())
 }
 
 /// Strip control characters from a peer-controlled string before printing it, so a crafted
@@ -969,27 +759,9 @@ fn now_unix() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-/// Resolve a `host:port` (optionally prefixed with a `scheme://`) to a socket address.
-async fn resolve(url: &str) -> Result<SocketAddr> {
-    let host_port = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    tokio::net::lookup_host(host_port)
-        .await
-        .with_context(|| format!("resolving {host_port}"))?
-        .next()
-        .with_context(|| format!("no address for {host_port}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn resolve_strips_a_scheme_prefix() {
-        let a = resolve("127.0.0.1:7824").await.unwrap();
-        let b = resolve("quic://127.0.0.1:7824").await.unwrap();
-        assert_eq!(a, b);
-        assert_eq!(a.port(), 7824);
-    }
 
     fn offer(names: &[&str]) -> Offer {
         Offer {
@@ -1056,25 +828,47 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn the_sender_stops_waiting_for_a_receiver() {
-        let identity = keyp_identity::Identity::generate().unwrap();
-        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
-
-        let result = accept_receiver(&server, std::time::Duration::from_millis(50)).await;
-
-        match result {
-            Err(CliError::Network(e)) => assert!(e.to_string().contains("no receiver")),
-            _ => panic!("expected a network error"),
-        }
-    }
-
     #[test]
     fn a_staging_conflict_is_a_usage_error() {
         assert_eq!(CliError::from(CoreError::Busy("x".into())).code(), 2);
         assert_eq!(
             CliError::from(CoreError::UnsafeStaging("x".into())).code(),
             2
+        );
+    }
+
+    #[test]
+    fn session_errors_keep_their_exit_codes() {
+        assert_eq!(CliError::from(SessionError::Usage("x".into())).code(), 2);
+        assert_eq!(
+            CliError::from(SessionError::Network(anyhow::anyhow!("x"))).code(),
+            3
+        );
+        assert_eq!(CliError::from(SessionError::NotFound).code(), 6);
+        assert_eq!(
+            CliError::from(SessionError::Other(anyhow::anyhow!("x"))).code(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_delivers_every_event_before_returning() {
+        let (events, rx) = unbounded_channel();
+        let session = async move {
+            for n in 0..100 {
+                events.send(TransferEvent::Progress(n)).unwrap();
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, SessionError>(7)
+        };
+        let mut seen = Vec::new();
+
+        let result = drive(session, rx, |e| seen.push(e)).await;
+
+        assert!(matches!(result, Ok(7)));
+        assert_eq!(
+            seen,
+            (0..100).map(TransferEvent::Progress).collect::<Vec<_>>()
         );
     }
 

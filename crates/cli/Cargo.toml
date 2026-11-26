@@ -32,6 +32,7 @@ getrandom.workspace = true
 indicatif.workspace = true
 quinn.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 toml.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
