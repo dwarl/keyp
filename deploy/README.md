@@ -161,7 +161,7 @@ Both ports are reachable by anyone, so be clear about what is and isn't defended
 - Slowloris is bounded: discovery has a 5 s per-request timeout + 30 s idle timeout + stream caps
   (B24).
 - Application state is capped and TTL-evicted: directory records (per-identity + total caps),
-  mailbox cells (10 000 max, 8 active claims per source IP, 120 s TTL), relay sessions (10 000
+  mailbox cells (10 000 max, 8 active claims per source IP, 600 s TTL), relay sessions (10 000
   max, 30 s TTL). So a flood cannot grow memory without bound.
 - Relay slots are protected by per-registration capability tokens (B22) — an observer who learns a
   session id cannot steal the slot or hijack the path.

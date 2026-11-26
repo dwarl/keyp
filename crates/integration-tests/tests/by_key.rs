@@ -113,7 +113,7 @@ async fn file_transfers_by_key_through_relay_and_discovery() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let conn = connect_on(magic_b, SYNTHETIC_PEER_ADDR, pin).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-        let accept = |_offer: &Offer| true;
+        let accept = |_offer: &Offer, _present: u64| true;
         let path = match receive_files(&mut tx, &mut rx, &out, accept, |_| {})
             .await
             .unwrap()

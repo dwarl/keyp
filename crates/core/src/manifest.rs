@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use keyp_wire::FileEntry;
 
+use crate::staging::PREFIX;
 use crate::{hash_and_size, CoreError, CoreResult};
 
 /// Upper bound on files plus empty directories in one offer.
@@ -106,6 +107,10 @@ pub async fn prepare(paths: &[PathBuf]) -> CoreResult<Source> {
                 }
                 let file_name = entry.file_name();
                 let file_name = file_name.to_str().ok_or_else(|| not_utf8(&child))?;
+                if is_staging_name(file_name) {
+                    source.skipped.push(child);
+                    continue;
+                }
                 children.push((child, format!("{name}/{file_name}"), metadata));
             }
             if children.is_empty() {
@@ -181,6 +186,11 @@ fn check_path(path: &str) -> CoreResult<usize> {
     }
 }
 
+/// Names reserved for partial data: received as content, expiry would later delete it.
+fn is_staging_name(part: &str) -> bool {
+    part.to_ascii_lowercase().starts_with(PREFIX)
+}
+
 /// Whether `path` is a plain relative path that cannot leave the directory it is joined to.
 /// Unsafe paths are refused rather than rewritten, so two entries can never silently collide.
 pub(crate) fn validate_path(path: &str) -> bool {
@@ -194,5 +204,6 @@ pub(crate) fn validate_path(path: &str) -> bool {
                 && !part.contains('\\')
                 && !part.chars().any(char::is_control)
                 && !windows_unsafe
+                && !is_staging_name(part)
         })
 }

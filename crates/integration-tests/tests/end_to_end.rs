@@ -37,7 +37,7 @@ async fn direct_transfer_over_quic_is_verified() {
     );
 
     let (mut tx, mut rx) = connection.open_bi().await.unwrap();
-    let result = receive_files(&mut tx, &mut rx, &out, |_| true, |_| {})
+    let result = receive_files(&mut tx, &mut rx, &out, |_, _| true, |_| {})
         .await
         .unwrap();
     // Await the sender's graceful close so our Complete ack is delivered before teardown (B10).

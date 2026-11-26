@@ -46,7 +46,7 @@ async fn transfer(
     let path = tokio::time::timeout(Duration::from_secs(30), async move {
         let conn = connect_on(magic_b, SYNTHETIC_PEER_ADDR, pin).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-        let accept = |_offer: &Offer| true;
+        let accept = |_offer: &Offer, _present: u64| true;
         let path = match receive_files(&mut tx, &mut rx, &out, accept, |_| {})
             .await
             .unwrap()

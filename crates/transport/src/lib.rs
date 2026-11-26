@@ -199,6 +199,10 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// Pings sent by the connecting side so that a quiet but healthy connection (the receiver at the
+/// accept prompt, or hashing partial data) outlives quinn's 30 s idle timeout.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Transport config for the relay path: magicsock prepends a 17-byte header (1 tag + 16-byte
 /// session id) to every QUIC datagram. QUIC forces a 1200-byte floor on the initial MTU, so we
 /// keep 1200 (outer datagram ≤ 1217, fine on any path ≥ 1280) and cap MTU discovery so a probed
@@ -210,6 +214,7 @@ fn relay_transport_config() -> Arc<quinn::TransportConfig> {
     mtud.upper_bound(SAFE_OUTER_MTU - RELAY_HEADER);
     let mut config = quinn::TransportConfig::default();
     config.initial_mtu(1200).mtu_discovery_config(Some(mtud));
+    config.keep_alive_interval(Some(KEEP_ALIVE));
 
     // Throughput tuning for the transfer path. The relay only forwards opaque datagrams —
     // congestion control and flow control run end-to-end between the two peers — so this is a
@@ -262,9 +267,11 @@ fn client_config() -> Result<quinn::ClientConfig> {
         .with_no_client_auth();
     crypto.alpn_protocols = vec![ALPN.to_vec()];
 
-    Ok(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(crypto)?,
-    )))
+    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto)?));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(KEEP_ALIVE));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 fn client_config_pinned(pinned: [u8; 32]) -> Result<quinn::ClientConfig> {
@@ -407,6 +414,35 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerCert {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Slow on purpose: outlives quinn's 30 s default idle timeout. Run with `--ignored`.
+    #[tokio::test]
+    #[ignore = "takes 35 s"]
+    async fn an_idle_transfer_connection_stays_open() {
+        let identity = Identity::generate().unwrap();
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            let connection = server.accept().await.unwrap();
+            let (mut tx, mut rx) = connection.accept_bi().await.unwrap();
+            let mut byte = [0u8; 1];
+            while rx.read_exact(&mut byte).await.is_ok() {
+                tx.write_all(&byte).await.unwrap();
+            }
+        });
+        let connection = connect(addr).await.unwrap();
+        let (mut tx, mut rx) = connection.open_bi().await.unwrap();
+        let mut byte = [0u8; 1];
+        tx.write_all(b"a").await.unwrap();
+        rx.read_exact(&mut byte).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_secs(35)).await;
+
+        tx.write_all(b"b").await.unwrap();
+        rx.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"b");
+        echo.abort();
+    }
 
     #[tokio::test]
     async fn client_and_server_exchange_bytes_over_a_stream() {

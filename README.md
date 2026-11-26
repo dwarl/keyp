@@ -17,8 +17,8 @@ Working and released (see [Releases](https://github.com/dwarl/keyp/releases) and
 - Own discovery + relay servers, NAT hole punching with relay fallback
 - Progress bar, typed exit codes, `config.toml`, trust store, `keyp doctor`, logging
 
-Not yet released: folder and multi-file transfer (see the changelog). Not yet implemented: resume of
-interrupted transfers.
+Not yet released: folder and multi-file transfer, resume of interrupted transfers (see the
+changelog).
 
 ## Install
 
@@ -113,8 +113,18 @@ keyp recv kp_… --out ./downloads
 The receiver sees the list before accepting. A transfer is all or nothing: files are staged in a
 hidden `.keyp-part-…` directory and moved into place only after every hash verifies. Existing files
 and folders are never overwritten or merged into. Symlinks and special files inside a folder are
-skipped with a warning; permissions and timestamps are not preserved. If `keyp` is killed
-mid-transfer, the staging directory is left behind and can be deleted.
+skipped with a warning; permissions and timestamps are not preserved. Names starting with
+`.keyp-part-` are reserved and not transferred.
+
+### Resuming an interrupted transfer
+
+Run both commands again (the key or code will be new) with the same `--out`. Only what is missing is
+sent, and every file is still verified in full. Partial data waits in `.keyp-part-…` for a day;
+after that the next `recv` into the same directory deletes it.
+
+### Waiting limits
+
+`send` waits 10 minutes for a receiver, and the receiver has 10 minutes to answer `accept?`.
 
 ### Exit codes
 
@@ -131,7 +141,7 @@ mid-transfer, the staging directory is left behind and can be deleted.
 ### Usage: connecting by short code
 
 The sender can hand out a short speakable code instead of a `kp_…` key. The code is single-use,
-expires in ~2 minutes, and is secured by a PAKE (SPAKE2): an attacker who does not know the code
+expires in 10 minutes, and is secured by a PAKE (SPAKE2): an attacker who does not know the code
 gets effectively one online guess, and the session secrets are revealed only to the peer that
 proves knowledge of the code.
 

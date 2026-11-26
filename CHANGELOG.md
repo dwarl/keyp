@@ -9,11 +9,22 @@ All notable changes to keyp are documented here. The format is based on
 ### Added
 - **Folders and multiple files.** `keyp send` takes any number of files and directories. Everything
   is hashed before the key is shown, and received all or nothing.
+- **Resume.** Running an interrupted transfer again sends only what is missing. Partial data is kept
+  for a day.
+- The accept prompt gives up after 10 minutes, and `send` stops waiting for a receiver after 10
+  minutes.
 
 ### Changed
 - **Breaking:** transfer protocol version 2. Both peers must run the same version; the relay and
-  discovery servers are unaffected.
+  relay is unaffected.
+- Keys and short codes are valid for 10 minutes (were 5 and about 2). **Redeploy the discovery
+  server before upgrading clients:** an old server closes codes after 2 minutes and may reject the
+  longer key records.
 - A peer-supplied path that is unsafe now rejects the whole offer instead of being rewritten.
+
+### Fixed
+- A receiver that took more than 30 seconds to accept lost the connection.
+- A receiver's refusal could reach the sender as a network error.
 
 ## [0.1.2] - 2026-06-18
 

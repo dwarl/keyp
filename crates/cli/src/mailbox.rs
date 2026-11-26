@@ -18,9 +18,11 @@ use keyp_wire::mailbox::{
 const MAILBOX_LIMIT: usize = 64 * 1024;
 /// How often to poll `Fetch` while waiting for the peer.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Overall handshake budget; just under the server's 120 s cell TTL so we fail with a clear
-/// message instead of polling a cell that no longer exists.
-const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(110);
+/// How long the sender waits for the receiver; just under the server's 600 s cell TTL so we fail
+/// with a clear message instead of polling a cell that no longer exists.
+const SENDER_DEADLINE: Duration = Duration::from_secs(590);
+/// How long the receiver waits for each reply: the sender is already there.
+const RECEIVER_DEADLINE: Duration = Duration::from_secs(110);
 
 // The ONLY place the two unrelated enums meet: the sender claims slot A and confirms as pake
 // side A; the receiver opens slot B and confirms as side B. Mixing these up makes the PAKE fail
@@ -104,13 +106,17 @@ impl MailboxClient {
 
     /// Wait for the peer's next body of `kind`, polling `Fetch` until the handshake deadline.
     async fn recv(&mut self, kind: u8) -> Result<Vec<u8>> {
-        let deadline = tokio::time::Instant::now() + HANDSHAKE_DEADLINE;
+        let budget = match self.slot {
+            SENDER_SLOT => SENDER_DEADLINE,
+            _ => RECEIVER_DEADLINE,
+        };
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
             if let Some(payload) = self.take(kind)? {
                 return Ok(payload);
             }
             if tokio::time::Instant::now() >= deadline {
-                bail!("timed out waiting for the other side (codes expire after ~2 minutes)");
+                bail!("timed out waiting for the other side (codes expire after 10 minutes)");
             }
             // A transient transport failure must not burn the one-shot cell: retry until the
             // deadline. Protocol-level answers (NotFound / Error) stay fatal.

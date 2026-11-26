@@ -11,7 +11,8 @@ use keyp_wire::discovery::{
 
 pub const MAX_RECORDS: usize = 50_000;
 pub const MAX_PER_IDENTITY: usize = 10;
-pub const MAX_TTL_SECS: u64 = 600;
+/// Ten-minute records plus the allowed clock skew.
+pub const MAX_TTL_SECS: u64 = 600 + FRESHNESS_SECS;
 pub const FRESHNESS_SECS: u64 = 60;
 
 type Key = ([u8; 32], [u8; 16]);
@@ -255,6 +256,18 @@ mod tests {
             d.handle(DiscoveryRequest::Publish { record: r2 }, 1_000),
             DiscoveryResponse::Error { .. }
         ));
+    }
+
+    /// Keys live 10 minutes, also when the sender's clock runs a little ahead of ours.
+    #[test]
+    fn accepts_a_ten_minute_record_from_a_fast_clock() {
+        let mut d = Directory::new();
+        let id = Identity::generate().unwrap();
+        let record = signed(&id, [3u8; 16], 1_030, 1_630);
+        assert_eq!(
+            d.handle(DiscoveryRequest::Publish { record }, 1_000),
+            DiscoveryResponse::PublishOk
+        );
     }
 
     #[test]

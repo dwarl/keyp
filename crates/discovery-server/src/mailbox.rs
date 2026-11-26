@@ -17,7 +17,7 @@ pub const MAX_MSGS_PER_SLOT: usize = 8;
 pub const MAX_CELL_BYTES: usize = 64 * 1024;
 /// A cell is evicted once more than this many seconds have elapsed since it was claimed (a cell
 /// exactly at the TTL boundary still survives).
-pub const CELL_TTL_SECS: u64 = 120;
+pub const CELL_TTL_SECS: u64 = 600;
 /// Max simultaneously-live cells claimed from one source IP. Narrows nameplate-flood DoS without
 /// any persistent per-client state (the count is derived from live cells).
 pub const MAX_CELLS_PER_IP: usize = 8;
@@ -535,6 +535,14 @@ mod tests {
             ),
             MailboxResponse::Error { .. }
         ));
+    }
+
+    #[test]
+    fn a_code_is_still_open_after_ten_minutes() {
+        let mut m = Mailbox::new();
+        claim(&mut m, 1_000);
+        m.evict_expired(1_600);
+        assert_eq!(m.cell_count(), 1);
     }
 
     #[test]

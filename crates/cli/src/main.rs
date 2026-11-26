@@ -7,6 +7,7 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,10 +17,11 @@ use clap::{Parser, Subcommand};
 use keyp_cli::identity_store::load_or_generate;
 use keyp_cli::mailbox;
 use keyp_core::{
-    prepare, receive_files, send_files, CoreError, Offer, ReceiveResult, SendOutcome, Source,
+    prepare, receive_files, send_files, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome,
+    Source,
 };
 use keyp_magicsock::{MagicSocket, SYNTHETIC_PEER_ADDR};
-use keyp_transport::{connect, connect_on, Server};
+use keyp_transport::{connect, connect_on, Connection, Server};
 use keyp_wire::discovery::{
     decode_response, encode_request, record_signing_bytes, unpublish_signing_bytes,
     DiscoveryRequest, DiscoveryResponse, Record, SignedRecord, DISCOVERY_VERSION,
@@ -29,8 +31,12 @@ use keyp_wire::relay::Role;
 use keyp_wire::ticket::{Ticket, TICKET_VERSION};
 
 /// How long a published record stays valid (seconds); within the discovery server's max TTL.
-const RECORD_TTL_SECS: u64 = 300;
+const RECORD_TTL_SECS: u64 = 600;
 const DISCOVERY_LIMIT: usize = 64 * 1024;
+/// How long `send` waits for a receiver once the key or code is out.
+const RECEIVER_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long the receiver has to answer the accept prompt.
+const PROMPT_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// How many entries of a multi-file offer or result are listed before summarising.
 const LISTED: usize = 10;
 /// How long the receiver waits for the sender's graceful close before tearing down anyway (B10).
@@ -155,9 +161,10 @@ impl From<CoreError> for CliError {
                 CliError::Network(anyhow::Error::new(e))
             }
             CoreError::PeerReported(_) => CliError::Other(anyhow::Error::new(e)),
-            CoreError::DestinationExists(_) | CoreError::Source(_) => {
-                CliError::Usage(display_safe(&e.to_string()))
-            }
+            CoreError::DestinationExists(_)
+            | CoreError::Busy(_)
+            | CoreError::UnsafeStaging(_)
+            | CoreError::Source(_) => CliError::Usage(display_safe(&e.to_string())),
         }
     }
 }
@@ -446,7 +453,7 @@ async fn serve_one_transfer(
     magic: Arc<MagicSocket>,
     source: &Source,
 ) -> std::result::Result<(), CliError> {
-    let connection = server.accept().await.map_err(CliError::Network)?;
+    let connection = accept_receiver(server, RECEIVER_WAIT).await?;
 
     let total = source.offer().total_size();
     let bar: BarSlot = Arc::new(StdMutex::new(Some(progress_bar(total))));
@@ -457,18 +464,42 @@ async fn serve_one_transfer(
     let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
     let outcome = send_files(&mut tx, &mut rx, source, |n| pb.set_position(n)).await;
     watcher.abort();
-    match outcome? {
-        SendOutcome::Completed => pb.finish_with_message("done"),
-        SendOutcome::Declined => {
-            pb.finish_and_clear();
-            return Err(CliError::Declined);
-        }
-    }
-    // Graceful close: the receiver keeps its endpoint alive until it sees this, so its `Complete`
-    // ack is delivered before either side tears down (B10).
+    // Close on every outcome: a receiver that refused or failed is waiting for this, so that what
+    // it told us is delivered before either side tears down (B10, B27).
     connection.close();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
-    Ok(())
+    finish_send(outcome?, &pb)
+}
+
+/// Wait up to `wait` for the receiver to connect.
+async fn accept_receiver(
+    server: &Server,
+    wait: std::time::Duration,
+) -> std::result::Result<Connection, CliError> {
+    tokio::time::timeout(wait, server.accept())
+        .await
+        .map_err(|_| {
+            CliError::Network(anyhow::anyhow!(
+                "no receiver connected in time; run send again"
+            ))
+        })?
+        .map_err(CliError::Network)
+}
+
+fn finish_send(
+    outcome: SendOutcome,
+    pb: &indicatif::ProgressBar,
+) -> std::result::Result<(), CliError> {
+    match outcome {
+        SendOutcome::Completed => {
+            pb.finish_with_message("done");
+            Ok(())
+        }
+        SendOutcome::Declined => {
+            pb.finish_and_clear();
+            Err(CliError::Declined)
+        }
+    }
 }
 
 /// Send by short code (S5): claim a mailbox slot, hand out the speakable code, run the PAKE
@@ -503,7 +534,7 @@ async fn send_by_code(source: Source) -> std::result::Result<(), CliError> {
         .map_err(CliError::Network)?;
     println!("code: {}", handshake.code);
     println!("on the other machine: keyp recv {}", handshake.code);
-    println!("waiting for the receiver — the code expires in ~2 minutes...");
+    println!("waiting for the receiver — the code expires in 10 minutes...");
 
     // PAKE + key confirmation + sealed connection info. The session_id is revealed only to the
     // peer that proved knowledge of the code (closes B1).
@@ -637,10 +668,7 @@ async fn relay_receive(
     let result =
         receive_and_report(&mut tx, &mut rx, &out, yes, bar, sender_label, record_fp).await;
     watcher.abort();
-    if result.is_ok() {
-        // Wait for the sender's graceful close so our `Complete` ack is delivered first (B10).
-        let _ = tokio::time::timeout(SHUTDOWN_GRACE, connection.closed()).await;
-    }
+    await_sender_close(&connection, &mut tx, &result).await;
     result
 }
 
@@ -674,18 +702,10 @@ async fn send_direct(source: Source, listen: SocketAddr) -> std::result::Result<
     let pb = progress_bar(source.offer().total_size());
     let connection = server.accept().await.map_err(CliError::Network)?;
     let (mut tx, mut rx) = connection.accept_bi().await.map_err(CliError::Network)?;
-    match send_files(&mut tx, &mut rx, &source, |n| pb.set_position(n)).await? {
-        SendOutcome::Completed => pb.finish_with_message("done"),
-        SendOutcome::Declined => {
-            pb.finish_and_clear();
-            return Err(CliError::Declined);
-        }
-    }
-    // Graceful close: the receiver keeps its endpoint alive until it sees this, so its `Complete`
-    // ack is delivered before either side tears down (B10).
+    let outcome = send_files(&mut tx, &mut rx, &source, |n| pb.set_position(n)).await;
     connection.close();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
-    Ok(())
+    finish_send(outcome?, &pb)
 }
 
 async fn recv_direct(
@@ -709,14 +729,25 @@ async fn recv_direct(
         None,
     )
     .await;
-    if result.is_ok() {
-        // Wait for the sender's graceful close so our `Complete` ack is delivered first (B10).
-        let _ = tokio::time::timeout(SHUTDOWN_GRACE, connection.closed()).await;
-    }
+    await_sender_close(&connection, &mut tx, &result).await;
     result
 }
 
 // ---- shared ------------------------------------------------------------------------------------
+
+/// When our last message is a verdict (done, refused, mismatch), wait for the sender to close so
+/// that it is delivered before our endpoint goes away (B10, B27).
+async fn await_sender_close(
+    connection: &Connection,
+    tx: &mut quinn::SendStream,
+    result: &std::result::Result<(), CliError>,
+) {
+    if matches!(result, Err(CliError::Network(_) | CliError::Other(_))) {
+        return;
+    }
+    let _ = tx.finish();
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, connection.closed()).await;
+}
 
 /// Receive a file, showing a progress bar after the offer is accepted.
 ///
@@ -732,9 +763,11 @@ async fn receive_and_report(
     record_fp: Option<(PathBuf, [u8; 32])>,
 ) -> std::result::Result<(), CliError> {
     let bar_d = bar.clone();
-    let decide = |offer: &Offer| {
-        let accepted = accept_offer(offer, yes, &sender_label);
+    let mut staged = None;
+    let decide = |offer: &Offer, present: u64| {
+        let accepted = accept_offer(offer, present, yes, &sender_label);
         if accepted {
+            staged = Some(staging_dir(out, offer));
             *bar_d.lock().unwrap() = Some(progress_bar(offer.total_size()));
             if let Some((dir, fp)) = &record_fp {
                 if let Err(e) = remember_sender(dir, fp) {
@@ -751,7 +784,17 @@ async fn receive_and_report(
         }
     };
 
-    let result = receive_files(tx, rx, out, decide, on_progress).await?;
+    let result = receive_files(tx, rx, out, decide, on_progress).await;
+    // After a failure, say what is left on disk and how to use it.
+    if !matches!(result, Ok(ReceiveResult::Completed { .. })) {
+        if let Some(dir) = staged.filter(|dir| dir.join("data").is_dir()) {
+            eprintln!(
+                "partial data kept in {} for a day; run the transfer again with the same --out to resume",
+                display_safe(&dir.display().to_string())
+            );
+        }
+    }
+    let result = result?;
     if let Some(pb) = bar.lock().unwrap().as_ref() {
         pb.finish_with_message("done");
     }
@@ -829,21 +872,55 @@ fn describe_offer(offer: &Offer) -> Vec<String> {
     lines
 }
 
-fn accept_offer(offer: &Offer, yes: bool, sender_label: &str) -> bool {
+fn accept_offer(offer: &Offer, present: u64, yes: bool, sender_label: &str) -> bool {
     for line in describe_offer(offer) {
         println!("{line}");
     }
     println!("{}", display_safe(sender_label));
+    if present > 0 {
+        println!(
+            "resuming: {present} of {} bytes already here",
+            offer.total_size()
+        );
+    }
     if yes {
         return true;
     }
     print!("accept? [y/N] ");
     let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // A plain thread: a blocked stdin read cannot be cancelled, only abandoned.
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            line.clear();
+        }
+        let _ = tx.send(line);
+    });
+    // `block_in_place` keeps the connection driven by other workers while we wait.
+    match tokio::task::block_in_place(|| parse_answer(rx.recv_timeout(PROMPT_WAIT))) {
+        Answer::Yes => true,
+        Answer::No => false,
+        Answer::TimedOut => {
+            println!("\nno answer in 10 minutes");
+            false
+        }
     }
-    matches!(line.trim(), "y" | "Y" | "yes")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Yes,
+    No,
+    TimedOut,
+}
+
+fn parse_answer(line: std::result::Result<String, RecvTimeoutError>) -> Answer {
+    match line {
+        Ok(line) if matches!(line.trim(), "y" | "Y" | "yes") => Answer::Yes,
+        Err(RecvTimeoutError::Timeout) => Answer::TimedOut,
+        _ => Answer::No,
+    }
 }
 
 /// Load config from the standard dir, mapping IO/parse errors to a usage error.
@@ -959,6 +1036,46 @@ mod tests {
     #[test]
     fn an_unusable_source_is_a_usage_error() {
         assert_eq!(CliError::from(CoreError::Source("x".into())).code(), 2);
+    }
+
+    #[test]
+    fn only_an_explicit_yes_accepts_and_silence_times_out() {
+        for yes in ["y\n", "Y", " yes \n"] {
+            assert_eq!(parse_answer(Ok(yes.to_string())), Answer::Yes);
+        }
+        for no in ["", "\n", "n", "yep"] {
+            assert_eq!(parse_answer(Ok(no.to_string())), Answer::No);
+        }
+        assert_eq!(
+            parse_answer(Err(RecvTimeoutError::Timeout)),
+            Answer::TimedOut
+        );
+        assert_eq!(
+            parse_answer(Err(RecvTimeoutError::Disconnected)),
+            Answer::No
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sender_stops_waiting_for_a_receiver() {
+        let identity = keyp_identity::Identity::generate().unwrap();
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+
+        let result = accept_receiver(&server, std::time::Duration::from_millis(50)).await;
+
+        match result {
+            Err(CliError::Network(e)) => assert!(e.to_string().contains("no receiver")),
+            _ => panic!("expected a network error"),
+        }
+    }
+
+    #[test]
+    fn a_staging_conflict_is_a_usage_error() {
+        assert_eq!(CliError::from(CoreError::Busy("x".into())).code(), 2);
+        assert_eq!(
+            CliError::from(CoreError::UnsafeStaging("x".into())).code(),
+            2
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ async fn transfer(
     let (mut b_rd, mut b_wr) = tokio::io::split(b);
     let sender =
         tokio::spawn(async move { send_files(&mut a_wr, &mut a_rd, &source, |_| {}).await });
-    let received = receive_files(&mut b_wr, &mut b_rd, out, |_| true, |_| {}).await;
+    let received = receive_files(&mut b_wr, &mut b_rd, out, |_, _| true, |_| {}).await;
     (sender.await.unwrap(), received)
 }
 
@@ -163,7 +163,7 @@ async fn hostile(
         let _ = a_wr.write_all(body).await;
         while matches!(a_rd.read(&mut sink).await, Ok(n) if n > 0) {}
     });
-    let result = receive_files(&mut b_wr, &mut b_rd, out, |_| true, |_| {}).await;
+    let result = receive_files(&mut b_wr, &mut b_rd, out, |_, _| true, |_| {}).await;
     drop((b_rd, b_wr));
     sender.abort();
     result
@@ -250,7 +250,7 @@ async fn one_bad_hash_keeps_nothing() {
         ReceiveResult::HashMismatch { name, .. } => assert_eq!(name, "d/bad"),
         other => panic!("expected HashMismatch, got {other:?}"),
     }
-    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    assert!(!tmp.path().join("d").exists());
 }
 
 #[tokio::test]
@@ -274,11 +274,12 @@ async fn a_connection_lost_midway_leaves_nothing() {
         a_wr.shutdown().await.unwrap();
     });
 
-    let result = receive_files(&mut b_wr, &mut b_rd, tmp.path(), |_| true, |_| {}).await;
+    let result = receive_files(&mut b_wr, &mut b_rd, tmp.path(), |_, _| true, |_| {}).await;
 
     sender.await.unwrap();
     assert!(result.is_err(), "got {result:?}");
-    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    assert!(!tmp.path().join("first").exists());
+    assert!(!tmp.path().join("second").exists());
 }
 
 /// On a case-insensitive filesystem `D/` and `d/` merge; that must fail cleanly rather than move

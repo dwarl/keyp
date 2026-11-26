@@ -130,7 +130,7 @@ async fn file_transfers_by_code_through_relay_and_discovery() {
             .await
             .unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-        let accept = |_offer: &Offer| true;
+        let accept = |_offer: &Offer, _present: u64| true;
         let path = match receive_files(&mut tx, &mut rx, &out, accept, |_| {})
             .await
             .unwrap()

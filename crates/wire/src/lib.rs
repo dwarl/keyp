@@ -69,8 +69,10 @@ pub enum ControlMessage {
     Dir { path: String },
     /// One file in the offer. The file bytes follow later, in this order.
     File { entry: FileEntry },
-    /// Receiver accepts the offer.
-    Accept,
+    /// Receiver accepts the offer; followed by `partial` [`Self::Have`] messages.
+    Accept { partial: u32 },
+    /// The receiver already has the first `bytes` of the offered file number `index`.
+    Have { index: u32, bytes: u64 },
     /// Receiver declines the offer.
     Reject { reason: String },
     /// Sent once the transfer has finished successfully.
