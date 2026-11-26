@@ -796,12 +796,14 @@ name = "keyp-magicsock"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "getrandom 0.2.17",
  "keyp-identity",
  "keyp-transport",
  "keyp-wire",
  "quinn",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

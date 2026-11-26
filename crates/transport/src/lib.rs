@@ -17,6 +17,13 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 /// Application-layer protocol negotiated during the TLS handshake.
 pub const ALPN: &[u8] = b"keyp/1";
 
+/// Application close code for a transfer abandoned on purpose (`done` is 0).
+pub const CANCELLED: u32 = 1;
+
+/// How long [`Connection::cancel`] lets stream resets reach the peer before closing, and then
+/// keeps the closed connection around so the close itself goes out.
+const CANCEL_LINGER: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A listening QUIC endpoint (the sender side).
 pub struct Server {
     endpoint: quinn::Endpoint,
@@ -172,10 +179,78 @@ impl Connection {
         self.inner.close(0u32.into(), b"done");
     }
 
+    /// Abandon the connection: close it with [`CANCELLED`], so the peer can tell a deliberate
+    /// cancel from a network failure (see [`Connection::cancelled_by_peer`]). Reset open streams
+    /// with [`CANCELLED`] first ([`cancel_streams`]): unlike the close, those frames are
+    /// retransmitted until the peer has them.
+    ///
+    /// Safe to call while the caller is being torn down: the connection is kept for a moment, so
+    /// those frames and the close still go out after the last `Connection` is dropped.
+    pub fn cancel(&self) {
+        let Some(runtime) = quinn::default_runtime() else {
+            self.inner.close(CANCELLED.into(), b"cancelled");
+            return;
+        };
+        let handles = (self.inner.clone(), self._endpoint.clone());
+        let rt = runtime.clone();
+        runtime.spawn(Box::pin(async move {
+            sleep(&*rt, CANCEL_LINGER).await;
+            handles.0.close(CANCELLED.into(), b"cancelled");
+            sleep(&*rt, CANCEL_LINGER).await;
+            drop(handles);
+        }));
+    }
+
+    /// Whether the peer closed this connection with [`Connection::cancel`]. Ask before closing
+    /// it ourselves: a local close replaces the recorded reason.
+    pub fn cancelled_by_peer(&self) -> bool {
+        matches!(
+            self.inner.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(close))
+                if close.error_code == CANCELLED.into()
+        )
+    }
+
     /// Resolve once the connection has closed (peer close or transport error).
     pub async fn closed(&self) {
         let _ = self.inner.closed().await;
     }
+}
+
+/// Reset a transfer's streams with [`CANCELLED`] (see [`Connection::cancel`]).
+pub fn cancel_streams(send: &mut quinn::SendStream, recv: &mut quinn::RecvStream) {
+    let _ = send.reset(CANCELLED.into());
+    let _ = recv.stop(CANCELLED.into());
+}
+
+/// Whether a stream I/O error means the peer cancelled: it reset or stopped the stream, or closed
+/// the connection, with [`CANCELLED`].
+pub fn is_peer_cancel(error: &std::io::Error) -> bool {
+    let code = quinn::VarInt::from_u32(CANCELLED);
+    let closed = |e: &quinn::ConnectionError| matches!(e, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == code);
+    let Some(inner) = error.get_ref() else {
+        return false;
+    };
+    if let Some(e) = inner.downcast_ref::<quinn::ReadError>() {
+        return match e {
+            quinn::ReadError::Reset(c) => *c == code,
+            quinn::ReadError::ConnectionLost(e) => closed(e),
+            _ => false,
+        };
+    }
+    if let Some(e) = inner.downcast_ref::<quinn::WriteError>() {
+        return match e {
+            quinn::WriteError::Stopped(c) => *c == code,
+            quinn::WriteError::ConnectionLost(e) => closed(e),
+            _ => false,
+        };
+    }
+    false
+}
+
+async fn sleep(runtime: &dyn quinn::Runtime, duration: std::time::Duration) {
+    let mut timer = runtime.new_timer(std::time::Instant::now() + duration);
+    std::future::poll_fn(|cx| timer.as_mut().poll(cx)).await;
 }
 
 /// Raw identity fingerprint of a certificate: BLAKE3 of its SubjectPublicKeyInfo.
@@ -467,6 +542,65 @@ mod tests {
         assert_eq!(echoed, b"ping");
 
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_peer_tells_a_cancel_from_a_plain_close() {
+        for cancel in [true, false] {
+            let identity = Identity::generate().unwrap();
+            let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+            let addr = server.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let conn = server.accept().await.unwrap();
+                conn.closed().await;
+                conn.cancelled_by_peer()
+            });
+
+            let conn = connect(addr).await.unwrap();
+            if cancel {
+                conn.cancel();
+            } else {
+                conn.close();
+            }
+
+            let seen = tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(seen, cancel);
+            assert!(!conn.cancelled_by_peer(), "our own close is not the peer's");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reader_recognises_a_cancelled_stream() {
+        use tokio::io::AsyncReadExt;
+        let identity = Identity::generate().unwrap();
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            let (_tx, mut rx) = conn.accept_bi().await.unwrap();
+            let mut buf = [0u8; 1024];
+            // Through tokio's `AsyncRead`, as keyp-core reads, so the error is an `io::Error`.
+            let error = AsyncReadExt::read_exact(&mut rx, &mut buf)
+                .await
+                .unwrap_err();
+            is_peer_cancel(&error)
+        });
+
+        let conn = connect(addr).await.unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        tx.write_all(b"partial").await.unwrap();
+        cancel_streams(&mut tx, &mut rx);
+        conn.cancel();
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(seen);
+        assert!(!is_peer_cancel(&std::io::Error::other("unrelated")));
     }
 
     #[tokio::test]

@@ -37,6 +37,8 @@ const RECEIVER_WAIT: Duration = Duration::from_secs(600);
 /// How long either side waits for the peer's graceful close before tearing down anyway (B10).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const PATH_POLL: Duration = Duration::from_millis(300);
+/// How long a broken transfer waits for the peer's close, to tell a cancel from a failure.
+const CLOSE_REASON_WAIT: Duration = Duration::from_millis(500);
 
 /// What a running session reports. The final outcome is the function's return value, not an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +79,9 @@ pub enum SessionError {
     /// The key or code is unknown to the server, or expired.
     #[error("key or code not found or expired")]
     NotFound,
+    /// The peer abandoned the transfer on purpose.
+    #[error("the other side cancelled the transfer")]
+    Cancelled,
     #[error("{0:#}")]
     Other(anyhow::Error),
 }
@@ -167,28 +172,53 @@ pub async fn send_by_key(
         content_hash: None,
     }
     .encode()?;
+    // ALWAYS unpublish (single-use) however the transfer ends, so the key can't be resolved
+    // again while it points at a finished/closed session (B20); the guard covers a dropped future.
+    let mut unpublish = Unpublish {
+        discovery_addr,
+        request: Some(DiscoveryRequest::Unpublish {
+            id_fingerprint: identity.id_fingerprint(),
+            session_id,
+            sig: identity.sign(&unpublish_signing_bytes(
+                &identity.id_fingerprint(),
+                &session_id,
+            ))?,
+        }),
+    };
     emit(&events, TransferEvent::Key(ticket));
     emit(&events, TransferEvent::WaitingForReceiver);
 
-    // Run the transfer, then ALWAYS unpublish (single-use) regardless of how it ended, so the
-    // key can't be resolved again while it points at a finished/closed session (B20).
     let outcome = serve_one_transfer(&server, magic, source, &events).await;
-
-    let sig = identity.sign(&unpublish_signing_bytes(
-        &identity.id_fingerprint(),
-        &session_id,
-    ))?;
-    let _ = discovery_request(
-        discovery_addr,
-        DiscoveryRequest::Unpublish {
-            id_fingerprint: identity.id_fingerprint(),
-            session_id,
-            sig,
-        },
-    )
-    .await;
-
+    unpublish.now().await;
     outcome
+}
+
+/// Withdraws a published key: awaited on the normal path, spawned if the session is dropped.
+struct Unpublish {
+    discovery_addr: SocketAddr,
+    request: Option<DiscoveryRequest>,
+}
+
+impl Unpublish {
+    async fn now(&mut self) {
+        if let Some(request) = self.request.take() {
+            let _ = discovery_request(self.discovery_addr, request).await;
+        }
+    }
+}
+
+impl Drop for Unpublish {
+    fn drop(&mut self) {
+        let (Some(request), Ok(runtime)) =
+            (self.request.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let addr = self.discovery_addr;
+        runtime.spawn(async move {
+            let _ = discovery_request(addr, request).await;
+        });
+    }
 }
 
 /// Claim a short code, run the PAKE handshake with whoever enters it to hand over the sealed
@@ -248,14 +278,17 @@ pub async fn send_direct(
 
     let connection = server.accept().await.map_err(SessionError::Network)?;
     emit(&events, TransferEvent::Connected);
-    let (mut tx, mut rx) = connection
+    let (tx, rx) = connection
         .accept_bi()
         .await
         .map_err(SessionError::Network)?;
-    let outcome = send_files(&mut tx, &mut rx, source, progress(&events)).await;
+    let mut streams = Streams::new(&connection, tx, rx);
+    let outcome = send_files(&mut streams.tx, &mut streams.rx, source, progress(&events)).await;
+    streams.armed = false;
+    let outcome = peer_cancel(&connection, outcome).await;
     connection.close();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
-    Ok(outcome?)
+    outcome
 }
 
 /// Accept one receiver on `server` and send `source` over it.
@@ -268,17 +301,72 @@ async fn serve_one_transfer(
     let connection = accept_receiver(server, RECEIVER_WAIT).await?;
     emit(events, TransferEvent::Connected);
     let watcher = spawn_path_watcher(magic, events.clone());
-    let (mut tx, mut rx) = connection
+    let (tx, rx) = connection
         .accept_bi()
         .await
         .map_err(SessionError::Network)?;
-    let outcome = send_files(&mut tx, &mut rx, source, progress(events)).await;
-    watcher.abort();
+    let mut streams = Streams::new(&connection, tx, rx);
+    let outcome = send_files(&mut streams.tx, &mut streams.rx, source, progress(events)).await;
+    drop(watcher);
+    streams.armed = false;
+    // Before our own close, which replaces the peer's close reason.
+    let outcome = peer_cancel(&connection, outcome).await;
     // Close on every outcome: a receiver that refused or failed is waiting for this, so that what
     // it told us is delivered before either side tears down (B10, B27).
     connection.close();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
-    Ok(outcome?)
+    outcome
+}
+
+/// A transfer's streams. While `armed`, dropping them (the session future was dropped
+/// mid-transfer) cancels the transfer, so the peer sees [`SessionError::Cancelled`] rather than
+/// a broken connection.
+struct Streams<'a> {
+    connection: &'a Connection,
+    tx: quinn::SendStream,
+    rx: quinn::RecvStream,
+    armed: bool,
+}
+
+impl<'a> Streams<'a> {
+    fn new(connection: &'a Connection, tx: quinn::SendStream, rx: quinn::RecvStream) -> Self {
+        Self {
+            connection,
+            tx,
+            rx,
+            armed: true,
+        }
+    }
+}
+
+impl Drop for Streams<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            keyp_transport::cancel_streams(&mut self.tx, &mut self.rx);
+            self.connection.cancel();
+        }
+    }
+}
+
+/// A transfer that broke because the peer cancelled it is reported as such. When only the
+/// connection close says so, it can arrive a moment after the stream broke, so wait briefly.
+async fn peer_cancel<T>(
+    connection: &Connection,
+    result: std::result::Result<T, CoreError>,
+) -> Result<T> {
+    match &result {
+        Err(CoreError::Io(e)) if keyp_transport::is_peer_cancel(e) => {
+            return Err(SessionError::Cancelled)
+        }
+        Err(CoreError::Io(_) | CoreError::Protocol(_)) => {
+            let _ = tokio::time::timeout(CLOSE_REASON_WAIT, connection.closed()).await;
+            if connection.cancelled_by_peer() {
+                return Err(SessionError::Cancelled);
+            }
+        }
+        _ => {}
+    }
+    Ok(result?)
 }
 
 /// Wait up to `wait` for the receiver to connect.
@@ -347,11 +435,13 @@ pub async fn locate_by_code(code: &str, config: &Config) -> Result<ConnectInfo> 
 
 /// Connect to the sender in `info` through the relay (upgrading to a direct path when possible),
 /// pinning its identity, and receive into `out`. `decide` sees the offer and how many of its
-/// bytes are already here, and says whether to accept.
+/// bytes are already here, and says whether to accept. `on_outcome` sees how the transfer ended
+/// as soon as that is known, before the wait for the sender's close.
 pub async fn receive(
     info: &ConnectInfo,
     out: &Path,
     decide: impl FnOnce(&Offer, u64) -> bool,
+    on_outcome: impl FnOnce(&std::result::Result<ReceiveResult, CoreError>),
     events: UnboundedSender<TransferEvent>,
 ) -> Result<ReceiveResult> {
     let relay_addr = resolve(&info.relay_addr)
@@ -367,11 +457,21 @@ pub async fn receive(
     emit(&events, TransferEvent::Connected);
 
     let watcher = spawn_path_watcher(magic, events.clone());
-    let (mut tx, mut rx) = connection.open_bi().await.map_err(SessionError::Network)?;
-    let result = receive_files(&mut tx, &mut rx, out, decide, progress(&events)).await;
-    watcher.abort();
-    await_sender_close(&connection, &mut tx, &result).await;
-    Ok(result?)
+    let (tx, rx) = connection.open_bi().await.map_err(SessionError::Network)?;
+    let mut streams = Streams::new(&connection, tx, rx);
+    let result = receive_files(
+        &mut streams.tx,
+        &mut streams.rx,
+        out,
+        decide,
+        progress(&events),
+    )
+    .await;
+    drop(watcher);
+    streams.armed = false;
+    on_outcome(&result);
+    await_sender_close(&connection, &mut streams.tx, &result).await;
+    peer_cancel(&connection, result).await
 }
 
 /// Dev/LAN mode: connect straight to a sender at `addr` and receive into `out`. The sender's
@@ -380,6 +480,7 @@ pub async fn receive_direct(
     addr: SocketAddr,
     out: &Path,
     decide: impl FnOnce(&Offer, u64) -> bool,
+    on_outcome: impl FnOnce(&std::result::Result<ReceiveResult, CoreError>),
     events: UnboundedSender<TransferEvent>,
 ) -> Result<ReceiveResult> {
     let connection = connect(addr).await.map_err(SessionError::Network)?;
@@ -387,10 +488,20 @@ pub async fn receive_direct(
         &events,
         TransferEvent::PeerFingerprint(connection.peer_fingerprint()),
     );
-    let (mut tx, mut rx) = connection.open_bi().await.map_err(SessionError::Network)?;
-    let result = receive_files(&mut tx, &mut rx, out, decide, progress(&events)).await;
-    await_sender_close(&connection, &mut tx, &result).await;
-    Ok(result?)
+    let (tx, rx) = connection.open_bi().await.map_err(SessionError::Network)?;
+    let mut streams = Streams::new(&connection, tx, rx);
+    let result = receive_files(
+        &mut streams.tx,
+        &mut streams.rx,
+        out,
+        decide,
+        progress(&events),
+    )
+    .await;
+    streams.armed = false;
+    on_outcome(&result);
+    await_sender_close(&connection, &mut streams.tx, &result).await;
+    peer_cancel(&connection, result).await
 }
 
 /// When our last message is a verdict (done, refused, mismatch, can't store), wait for the sender
@@ -421,12 +532,21 @@ fn progress(events: &UnboundedSender<TransferEvent>) -> impl FnMut(u64) {
     move |n| emit(&events, TransferEvent::Progress(n))
 }
 
-/// Report the active path whenever it changes, until aborted.
+/// Stops the path watcher when dropped, including when the session itself is dropped.
+struct PathWatcher(tokio::task::JoinHandle<()>);
+
+impl Drop for PathWatcher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Report the active path whenever it changes, until the returned watcher is dropped.
 fn spawn_path_watcher(
     magic: Arc<MagicSocket>,
     events: UnboundedSender<TransferEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> PathWatcher {
+    PathWatcher(tokio::spawn(async move {
         let mut last = None;
         loop {
             let direct = magic.active_direct().is_some();
@@ -436,7 +556,7 @@ fn spawn_path_watcher(
             }
             tokio::time::sleep(PATH_POLL).await;
         }
-    })
+    }))
 }
 
 fn new_session_id() -> Result<[u8; 16]> {

@@ -27,14 +27,17 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Result;
+use bytes::{Bytes, BytesMut};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use keyp_wire::relay::{RegisterBody, RelayFrame, Role, RELAY_VERSION};
+use keyp_wire::relay::{
+    decode_data, encode_data, RegisterBody, RelayFrame, Role, DATA_HEADER_LEN, RELAY_VERSION,
+};
 
-use crate::direct::{decode as decode_direct, DirectFrame};
+use crate::direct::{decode as decode_direct, DirectFrame, DATA_HEADER_LEN as DIRECT_HEADER_LEN};
 use crate::ice::{run_ice, IceState, InboundSignal};
 use crate::socket::UdpDatagramSocket;
 
@@ -66,6 +69,12 @@ const SIGNAL_QUEUE: usize = 256;
 /// must not permanently kill the connection's receive path (quinn would see `BrokenPipe`).
 const MAX_CONSECUTIVE_RECV_ERRORS: usize = 100;
 
+/// Largest datagram the reader accepts (max UDP payload).
+const MAX_DATAGRAM: usize = 65535;
+
+/// Size of each receive slab; inbound QUIC datagrams are handed out as views into it.
+const RECV_SLAB: usize = 256 * 1024;
+
 /// A `quinn::AsyncUdpSocket` that routes QUIC traffic through a relay and runs ICE underneath.
 #[derive(Debug)]
 pub struct MagicSocket {
@@ -78,7 +87,7 @@ pub struct MagicSocket {
     /// Decoded QUIC payloads ready for `poll_recv` to hand to quinn.
     /// The `Mutex` is never actually contended — it exists only because `Receiver` is
     /// `!Sync` and quinn calls `poll_recv` through a shared `&self` reference.
-    quic_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    quic_rx: Mutex<mpsc::Receiver<Bytes>>,
     // Kept alive so the ICE task's inbound_rx doesn't see a disconnected channel on drop.
     #[allow(dead_code)]
     inbound_tx: mpsc::Sender<InboundSignal>,
@@ -156,17 +165,18 @@ impl MagicSocket {
         let active_direct = Arc::new(Mutex::new(None::<SocketAddr>));
         let controlling = matches!(role, Role::B);
         let (inbound_tx, inbound_rx) = mpsc::channel::<InboundSignal>(SIGNAL_QUEUE);
-        let (quic_tx, quic_rx) = mpsc::channel::<Vec<u8>>(QUIC_QUEUE);
+        let (quic_tx, quic_rx) = mpsc::channel::<Bytes>(QUIC_QUEUE);
 
         let reader_socket = socket.clone();
         let reader_inbound_tx = inbound_tx.clone();
         let reader_token = relay_token.clone();
         let reader = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65535];
+            let mut slab = RecvSlab::new();
             let mut consecutive_errors = 0usize;
             loop {
                 let res =
-                    std::future::poll_fn(|cx| reader_socket.poll_recv_from(cx, &mut buf)).await;
+                    std::future::poll_fn(|cx| reader_socket.poll_recv_from(cx, slab.recv_buf()))
+                        .await;
                 let (len, src) = match res {
                     Ok(ok) => {
                         consecutive_errors = 0;
@@ -180,13 +190,15 @@ impl MagicSocket {
                         continue;
                     }
                 };
-                let data = &buf[..len];
 
+                // QUIC data (the hot path) is passed on as a view into the slab: no copy, no
+                // allocation. Control frames are decoded in place and the slab region is reused.
                 if src == relay_addr {
-                    match RelayFrame::decode(data) {
-                        Ok(RelayFrame::Data { payload, .. }) => {
-                            let _ = quic_tx.try_send(payload);
-                        }
+                    if decode_data(slab.filled(len)).is_some() {
+                        let _ = quic_tx.try_send(slab.take(len).slice(DATA_HEADER_LEN..));
+                        continue;
+                    }
+                    match RelayFrame::decode(slab.filled(len)) {
                         Ok(RelayFrame::RegisterAck(ack)) => {
                             *reader_token.lock().expect("relay token mutex poisoned") =
                                 Some(ack.token);
@@ -199,10 +211,11 @@ impl MagicSocket {
                         _ => {}
                     }
                 } else {
-                    match decode_direct(data) {
-                        Ok(DirectFrame::Data(payload)) => {
-                            let _ = quic_tx.try_send(payload);
-                        }
+                    if crate::direct::is_data(slab.filled(len)) {
+                        let _ = quic_tx.try_send(slab.take(len).slice(DIRECT_HEADER_LEN..));
+                        continue;
+                    }
+                    match decode_direct(slab.filled(len)) {
                         Ok(DirectFrame::Ping(body)) => {
                             let _ =
                                 reader_inbound_tx.try_send(InboundSignal::Ping { from: src, body });
@@ -211,7 +224,7 @@ impl MagicSocket {
                             let _ =
                                 reader_inbound_tx.try_send(InboundSignal::Pong { from: src, body });
                         }
-                        Err(_) => {}
+                        Ok(DirectFrame::Data(_)) | Err(_) => {}
                     }
                 }
             }
@@ -283,12 +296,7 @@ impl AsyncUdpSocket for MagicSocket {
             None => {
                 // Datagrams in flight when the path flips direct<->relay are lost by design:
                 // QUIC treats that as ordinary packet loss and retransmits.
-                let frame = RelayFrame::Data {
-                    session_id: self.session_id,
-                    payload: transmit.contents.to_vec(),
-                }
-                .encode()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                let frame = encode_data(&self.session_id, transmit.contents);
                 self.socket.try_send_to(&frame, self.relay_addr).map(|_| ())
             }
         }
@@ -302,13 +310,24 @@ impl AsyncUdpSocket for MagicSocket {
     ) -> Poll<io::Result<usize>> {
         // Driver path — recover a poisoned lock rather than panic (see try_send).
         let mut rx = self.quic_rx.lock().unwrap_or_else(|e| e.into_inner());
-        match rx.poll_recv(cx) {
-            Poll::Ready(Some(payload)) => Poll::Ready(Ok(deliver_to_quinn(&payload, bufs, meta))),
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "reader task exited",
-            ))),
-            Poll::Pending => Poll::Pending,
+        loop {
+            match rx.poll_recv(cx) {
+                Poll::Ready(Some(payload)) => match deliver_to_quinn(&payload, bufs, meta) {
+                    Some(n) => return Poll::Ready(Ok(n)),
+                    None => tracing::debug!(
+                        len = payload.len(),
+                        buf = bufs[0].len(),
+                        "dropping inbound datagram larger than quinn's receive buffer"
+                    ),
+                },
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "reader task exited",
+                    )))
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 
@@ -318,13 +337,15 @@ impl AsyncUdpSocket for MagicSocket {
 }
 
 /// Copy a QUIC payload into quinn's receive buffer, presenting it as coming from the synthetic peer.
+/// Returns `None` (nothing written) if it does not fit: a truncated QUIC packet must be dropped,
+/// never delivered.
 fn deliver_to_quinn(
     payload: &[u8],
     bufs: &mut [io::IoSliceMut<'_>],
     meta: &mut [RecvMeta],
-) -> usize {
-    let n = payload.len().min(bufs[0].len());
-    bufs[0][..n].copy_from_slice(&payload[..n]);
+) -> Option<usize> {
+    let n = payload.len();
+    bufs[0].get_mut(..n)?.copy_from_slice(payload);
     meta[0] = RecvMeta {
         addr: SYNTHETIC_PEER_ADDR,
         len: n,
@@ -332,7 +353,42 @@ fn deliver_to_quinn(
         ecn: None,
         dst_ip: None,
     };
-    1
+    Some(1)
+}
+
+/// The reader's receive buffer. Datagrams are received straight into a slab and detached as
+/// `Bytes` views, so no per-datagram allocation or copy happens; a fresh slab is allocated only
+/// once the current one is used up (the old one is freed when its last view is dropped).
+struct RecvSlab {
+    buf: BytesMut,
+}
+
+impl RecvSlab {
+    fn new() -> Self {
+        Self {
+            buf: BytesMut::new(),
+        }
+    }
+
+    /// A `MAX_DATAGRAM`-byte writable region for the next datagram. Idempotent between `take`s.
+    fn recv_buf(&mut self) -> &mut [u8] {
+        if self.buf.capacity() < MAX_DATAGRAM {
+            self.buf = BytesMut::with_capacity(RECV_SLAB);
+        }
+        // Only zero-fills bytes not initialized yet (after a `take`, that's the taken length).
+        self.buf.resize(MAX_DATAGRAM, 0);
+        &mut self.buf[..]
+    }
+
+    /// The first `len` bytes just received, borrowed (region is reused on the next receive).
+    fn filled(&self, len: usize) -> &[u8] {
+        &self.buf[..len]
+    }
+
+    /// Detach the first `len` bytes just received as an immutable view into the slab.
+    fn take(&mut self, len: usize) -> Bytes {
+        self.buf.split_to(len).freeze()
+    }
 }
 
 /// Write-readiness poller for [`MagicSocket`]'s underlying UDP socket.
@@ -403,6 +459,56 @@ mod tests {
             }
         });
         addr
+    }
+
+    fn fresh_meta() -> [RecvMeta; 1] {
+        [RecvMeta::default()]
+    }
+
+    #[test]
+    fn deliver_copies_a_fitting_datagram() {
+        let mut storage = [0u8; 8];
+        let mut bufs = [io::IoSliceMut::new(&mut storage)];
+        let mut meta = fresh_meta();
+        assert_eq!(deliver_to_quinn(&[1, 2, 3], &mut bufs, &mut meta), Some(1));
+        assert_eq!(meta[0].len, 3);
+        assert_eq!(meta[0].stride, 3);
+        assert_eq!(meta[0].addr, SYNTHETIC_PEER_ADDR);
+        assert_eq!(&storage[..3], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn deliver_drops_an_oversized_datagram_instead_of_truncating() {
+        let mut storage = [0u8; 4];
+        let mut bufs = [io::IoSliceMut::new(&mut storage)];
+        let mut meta = fresh_meta();
+        assert_eq!(deliver_to_quinn(&[9; 5], &mut bufs, &mut meta), None);
+        assert_eq!(
+            meta[0].len, 0,
+            "meta must not describe a truncated datagram"
+        );
+        assert_eq!(storage, [0u8; 4], "quinn's buffer must be untouched");
+    }
+
+    #[test]
+    fn recv_slab_hands_out_independent_datagrams_across_rollover() {
+        let mut slab = RecvSlab::new();
+        let mut taken = Vec::new();
+        // Enough max-size datagrams to exhaust several slabs.
+        for i in 0..(3 * RECV_SLAB / MAX_DATAGRAM + 2) {
+            let buf = slab.recv_buf();
+            assert_eq!(buf.len(), MAX_DATAGRAM);
+            let len = if i % 2 == 0 { MAX_DATAGRAM } else { 1200 };
+            buf[..len].fill(i as u8);
+            taken.push((i as u8, len, slab.take(len)));
+        }
+        for (fill, len, bytes) in taken {
+            assert_eq!(bytes.len(), len);
+            assert!(
+                bytes.iter().all(|&b| b == fill),
+                "datagram {fill} corrupted"
+            );
+        }
     }
 
     #[tokio::test]

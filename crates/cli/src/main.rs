@@ -7,12 +7,14 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use keyp_cli::display_safe;
 use keyp_cli::identity_store::load_or_generate;
 use keyp_cli::session::{self, SessionError, TransferEvent};
 use keyp_core::{prepare, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome, Source};
@@ -141,6 +143,10 @@ impl From<SessionError> for CliError {
             SessionError::Usage(m) => CliError::Usage(m),
             SessionError::Network(e) => CliError::Network(e),
             SessionError::NotFound => CliError::NotFound,
+            // Same exit code as the dropped connection a peer's cancel used to look like.
+            SessionError::Cancelled => {
+                CliError::Network(anyhow::anyhow!("the other side cancelled the transfer"))
+            }
             SessionError::Other(e) => CliError::Other(e),
         }
     }
@@ -499,10 +505,8 @@ async fn recv(
     let view = Receiving::default();
     let decide = view.decider(out, yes, sender_label, record_fp);
     let (events, rx) = unbounded_channel();
-    let result = drive(session::receive(&info, out, decide, events), rx, |e| {
-        view.show(e)
-    })
-    .await;
+    let session = session::receive(&info, out, decide, view.on_outcome(), events);
+    let result = drive(session, rx, |e| view.show(e)).await;
     view.report(result)
 }
 
@@ -511,12 +515,8 @@ async fn recv_direct(addr: SocketAddr, out: &Path, yes: bool) -> std::result::Re
     let view = Receiving::default();
     let decide = view.decider(out, yes, "direct connection".to_string(), None);
     let (events, rx) = unbounded_channel();
-    let result = drive(
-        session::receive_direct(addr, out, decide, events),
-        rx,
-        |e| view.show(e),
-    )
-    .await;
+    let session = session::receive_direct(addr, out, decide, view.on_outcome(), events);
+    let result = drive(session, rx, |e| view.show(e)).await;
     view.report(result)
 }
 
@@ -526,6 +526,7 @@ struct Receiving {
     bar: Mutex<Bar>,
     /// Where an accepted offer is staged, for the resume hint after a failure.
     staged: Mutex<Option<PathBuf>>,
+    announced: AtomicBool,
 }
 
 impl Receiving {
@@ -570,13 +571,14 @@ impl Receiving {
         }
     }
 
-    /// Print how the receive ended and map it to the exit status.
-    fn report(
-        &self,
-        result: std::result::Result<ReceiveResult, CliError>,
-    ) -> std::result::Result<(), CliError> {
+    /// Print how the receive ended (`None`: it failed), once. Called as soon as the outcome is
+    /// known, before the session waits for the sender's close.
+    fn announce(&self, outcome: Option<&ReceiveResult>) {
+        if self.announced.swap(true, Ordering::SeqCst) {
+            return;
+        }
         // After a failure, say what is left on disk and how to use it.
-        if !matches!(result, Ok(ReceiveResult::Completed { .. })) {
+        if !matches!(outcome, Some(ReceiveResult::Completed { .. })) {
             let staged = self.staged.lock().unwrap().take();
             if let Some(dir) = staged.filter(|dir| dir.join("data").is_dir()) {
                 eprintln!(
@@ -585,13 +587,10 @@ impl Receiving {
                 );
             }
         }
-        let result = result?;
+        let Some(outcome) = outcome else { return };
         self.bar.lock().unwrap().finish();
-        match result {
-            ReceiveResult::Rejected => {
-                println!("declined.");
-                Err(CliError::Declined)
-            }
+        match outcome {
+            ReceiveResult::Rejected => println!("declined."),
             ReceiveResult::Completed { offer, paths } => {
                 match offer.files.as_slice() {
                     [file] => println!(
@@ -611,20 +610,30 @@ impl Receiving {
                 if paths.len() > LISTED {
                     println!("... and {} more", paths.len() - LISTED);
                 }
-                Ok(())
             }
             ReceiveResult::HashMismatch { name, .. } => {
-                println!("received {} [MISMATCH] — discarded", display_safe(&name));
-                Err(CliError::Verification)
+                println!("received {} [MISMATCH] — discarded", display_safe(name))
             }
         }
     }
-}
 
-/// Strip control characters from a peer-controlled string before printing it, so a crafted
-/// filename or error message cannot inject ANSI escapes into the user's terminal (CP-11).
-fn display_safe(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    /// Print the outcome if that has not happened yet, and map it to the exit status.
+    fn report(
+        &self,
+        result: std::result::Result<ReceiveResult, CliError>,
+    ) -> std::result::Result<(), CliError> {
+        self.announce(result.as_ref().ok());
+        match result? {
+            ReceiveResult::Rejected => Err(CliError::Declined),
+            ReceiveResult::Completed { .. } => Ok(()),
+            ReceiveResult::HashMismatch { .. } => Err(CliError::Verification),
+        }
+    }
+
+    /// The session hook that announces the outcome before the close wait.
+    fn on_outcome(&self) -> impl FnOnce(&std::result::Result<ReceiveResult, CoreError>) + '_ {
+        |result| self.announce(result.as_ref().ok())
+    }
 }
 
 /// The lines shown to the receiver before accepting; peer-controlled names are sanitised.
@@ -845,6 +854,7 @@ mod tests {
             3
         );
         assert_eq!(CliError::from(SessionError::NotFound).code(), 6);
+        assert_eq!(CliError::from(SessionError::Cancelled).code(), 3);
         assert_eq!(
             CliError::from(SessionError::Other(anyhow::anyhow!("x"))).code(),
             1
@@ -870,6 +880,32 @@ mod tests {
             seen,
             (0..100).map(TransferEvent::Progress).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn an_early_announced_outcome_keeps_its_exit_code() {
+        let outcome = |kind| match kind {
+            0 => ReceiveResult::Rejected,
+            1 => ReceiveResult::HashMismatch {
+                offer: offer(&["a"]),
+                name: "a".into(),
+            },
+            _ => ReceiveResult::Completed {
+                offer: offer(&["a"]),
+                paths: Vec::new(),
+            },
+        };
+        for (kind, code) in [(0, Some(5)), (1, Some(4)), (2, None)] {
+            let view = Receiving::default();
+            view.on_outcome()(&Ok(outcome(kind)));
+            assert!(view.announced.load(Ordering::SeqCst));
+            assert_eq!(view.report(Ok(outcome(kind))).err().map(|e| e.code()), code);
+        }
+
+        let failed = Receiving::default();
+        failed.on_outcome()(&Err(CoreError::Protocol("x".into())));
+        let e = failed.report(Err(CliError::Network(anyhow::anyhow!("x"))));
+        assert_eq!(e.unwrap_err().code(), 3);
     }
 
     #[test]

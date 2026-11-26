@@ -127,7 +127,7 @@ function freshSend(items = []) {
 }
 
 function freshRecv(input = '') {
-  return { phase: 'idle', input, offer: null, connected: false, xfer: null, result: null, error: null };
+  return { phase: 'idle', input, offer: null, connected: false, xfer: null, result: null, error: null, notice: null };
 }
 
 function freshTransfer(total, done = 0) {
@@ -135,8 +135,7 @@ function freshTransfer(total, done = 0) {
 }
 
 function serverReady() {
-  const s = state.settings?.settings;
-  return Boolean(s && s.relayUrl && s.discoveryUrl);
+  return Boolean(state.settings?.ready);
 }
 
 function busy() {
@@ -238,13 +237,21 @@ async function startReceive() {
     });
     state.recv.phase = 'done';
   } catch (e) {
-    if (e?.kind === 'cancelled' || e?.kind === 'declined') state.recv = freshRecv(input);
-    else {
+    if (e?.kind === 'cancelled' || e?.kind === 'declined') {
+      state.recv = freshRecv(input);
+      state.recv.notice = partialText(e);
+    } else {
       state.recv.phase = 'error';
       state.recv.error = e;
     }
   }
   render();
+}
+
+function partialText(e) {
+  return e?.partial
+    ? `Partial data kept in ${e.partial} for a day. Receive again into the same folder to resume.`
+    : null;
 }
 
 function onRecvEvent(ev) {
@@ -358,13 +365,8 @@ function stat(iconName, label, value) {
 
 // ---- tiles -------------------------------------------------------------------------------------
 
-/// A peer-supplied name without control characters, as the CLI shows it.
-function clean(s) {
-  return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
-}
-
+/// Names arrive display-safe from the backend (no control or bidi characters).
 function itemTile(item, opts = {}) {
-  item = { ...item, name: clean(item.name), title: item.title && clean(item.title) };
   const ext = item.isDir ? '' : extOf(item.name);
   const tint = item.isDir ? 'teal' : tintOf(ext);
   return h(
@@ -632,6 +634,7 @@ function viewReceive() {
             ),
           ),
           grid([], { hint: [icon('down'), 'Incoming files appear here', h('small', {}, 'A kp_… key works too')] }),
+          r.notice && h('div', { class: 'note' }, r.notice),
         ],
         actions: [
           h(
@@ -683,17 +686,18 @@ function viewReceive() {
       };
     case 'done': {
       const res = r.result;
-      const tiles = res.paths.map((p) =>
-        itemTile({ name: basename(p), title: p, isDir: !extOf(basename(p)) && res.files > 1, sizeLabel: '' }, { onClick: () => invoke('reveal', { path: p }) }),
+      const tiles = res.items.map((item) =>
+        itemTile({ name: item.name, isDir: item.isDir, sizeLabel: '' }, { onClick: () => invoke('reveal', { path: item.path }) }),
       );
       return {
         body: [
           hero(`Received ${plural(res.files, 'file')}`, fmtBytes(res.bytes), pill('green', 'Verified', 'check')),
-          grid(tiles),
+          grid(tiles, { more: res.more }),
           h('div', { class: 'note' }, `Saved to ${folder}. Click a tile to show it.`),
+          res.more > 0 && h('div', { class: 'note' }, `…and ${res.more} more not shown.`),
         ],
         actions: [
-          h('button', { class: 'btn', onClick: () => res.paths[0] && invoke('reveal', { path: res.paths[0] }) }, icon('folder'), 'Show in Finder'),
+          h('button', { class: 'btn', onClick: () => res.items[0] && invoke('reveal', { path: res.items[0].path }) }, icon('folder'), 'Show in Finder'),
           h(
             'button',
             {
@@ -713,6 +717,7 @@ function viewReceive() {
         body: [
           hero('Not received', r.input.trim(), pill('red', 'Failed', 'close'), 'dim'),
           h('div', { class: 'note error' }, errorText(r.error)),
+          partialText(r.error) && h('div', { class: 'note' }, partialText(r.error)),
           grid([], { dim: true }),
         ],
         actions: [
@@ -830,11 +835,11 @@ async function saveSettings() {
   render();
 }
 
+/// Check the values on screen without saving them; only Save writes config.toml.
 async function checkConnection() {
-  await invoke('save_settings', { settings: state.settings.settings });
   state.checks = 'running';
   render();
-  state.checks = await invoke('check_connection');
+  state.checks = await invoke('check_connection', { settings: state.settings.settings });
   render();
 }
 
@@ -924,6 +929,7 @@ async function start() {
     state.settings = {
       settings: { relayUrl: '', discoveryUrl: '', strict: false },
       envOverride: false,
+      ready: false,
       fingerprint: '',
       downloadDir: '',
     };

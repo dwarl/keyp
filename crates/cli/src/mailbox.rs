@@ -16,8 +16,12 @@ use keyp_wire::mailbox::{
 
 /// Response size cap for one mailbox request (mirrors the server's request cap).
 const MAILBOX_LIMIT: usize = 64 * 1024;
-/// How often to poll `Fetch` while waiting for the peer.
+/// How often to poll `Fetch` while the wait is young.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long to keep polling at [`POLL_INTERVAL`] before backing off.
+const FAST_POLL_PHASE: Duration = Duration::from_secs(30);
+/// Ceiling of the backed-off poll interval.
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// How long the sender waits for the receiver; just under the server's 600 s cell TTL so we fail
 /// with a clear message instead of polling a cell that no longer exists.
 const SENDER_DEADLINE: Duration = Duration::from_secs(590);
@@ -44,6 +48,17 @@ impl std::fmt::Display for CodeNotFound {
 }
 
 impl std::error::Error for CodeNotFound {}
+
+/// The pause before the next `Fetch`: fast while a peer is likely to show up soon, then doubling
+/// up to [`MAX_POLL_INTERVAL`]. Each `Fetch` is a new connection (the server answers one request
+/// per connection), so a long wait must not keep polling at the fast rate.
+fn next_poll_interval(previous: Duration, elapsed: Duration) -> Duration {
+    if elapsed < FAST_POLL_PHASE {
+        POLL_INTERVAL
+    } else {
+        (previous * 2).min(MAX_POLL_INTERVAL)
+    }
+}
 
 /// One mailbox request/response over a fresh QUIC connection (TOFU — the mailbox is untrusted).
 async fn mailbox_request(addr: SocketAddr, request: MailboxRequest) -> Result<MailboxResponse> {
@@ -110,7 +125,9 @@ impl MailboxClient {
             SENDER_SLOT => SENDER_DEADLINE,
             _ => RECEIVER_DEADLINE,
         };
-        let deadline = tokio::time::Instant::now() + budget;
+        let started = tokio::time::Instant::now();
+        let deadline = started + budget;
+        let mut interval = POLL_INTERVAL;
         loop {
             if let Some(payload) = self.take(kind)? {
                 return Ok(payload);
@@ -139,7 +156,12 @@ impl MailboxClient {
             if let Some(payload) = self.take(kind)? {
                 return Ok(payload);
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
+            interval = next_poll_interval(interval, started.elapsed());
+            // Do not oversleep the deadline, so the timeout error comes on time.
+            tokio::time::sleep(
+                interval.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+            )
+            .await;
         }
     }
 }
@@ -276,6 +298,43 @@ mod tests {
         // The two PAKE bodies are untouched and come out in order.
         assert_eq!(client.take(BODY_KIND_PAKE).unwrap(), Some(vec![1]));
         assert_eq!(client.take(BODY_KIND_PAKE).unwrap(), Some(vec![3]));
+    }
+
+    #[test]
+    fn poll_interval_stays_fast_for_the_first_half_minute() {
+        let mut previous = POLL_INTERVAL;
+        for secs in [0, 1, 10, 29] {
+            previous = next_poll_interval(previous, Duration::from_secs(secs));
+            assert_eq!(previous, Duration::from_millis(500), "at {secs} s");
+        }
+    }
+
+    #[test]
+    fn poll_interval_doubles_after_fast_phase_up_to_the_cap() {
+        let at = Duration::from_secs(30);
+        let mut interval = Duration::from_millis(500);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            interval = next_poll_interval(interval, at);
+            seen.push(interval.as_millis());
+        }
+        assert_eq!(seen, [1000, 2000, 4000, 5000, 5000, 5000]);
+    }
+
+    #[test]
+    fn backoff_bounds_sender_polls_over_the_whole_deadline() {
+        // Ignoring round-trip time, count the Fetch connections a sender makes before giving up.
+        let mut elapsed = Duration::ZERO;
+        let mut interval = POLL_INTERVAL;
+        let mut polls = 0;
+        while elapsed < SENDER_DEADLINE {
+            polls += 1;
+            interval = next_poll_interval(interval, elapsed);
+            elapsed += interval;
+        }
+        // Was 1180 with a flat 500 ms interval.
+        assert!(polls <= 180, "{polls} polls");
+        assert_eq!(MAX_POLL_INTERVAL, Duration::from_secs(5));
     }
 
     #[test]

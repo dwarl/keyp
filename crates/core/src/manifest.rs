@@ -198,14 +198,94 @@ pub(crate) fn validate_path(path: &str) -> bool {
         && path.split('/').all(|part| {
             // Windows: drive letters and data streams (`:`), and silently trimmed trailing
             // dots and spaces, which could turn a name into `..`.
-            let windows_unsafe =
-                cfg!(windows) && (part.contains(':') || part.ends_with(['.', ' ']));
+            let windows_unsafe = cfg!(windows)
+                && (part.contains(':')
+                    || part.ends_with(['.', ' '])
+                    || is_windows_device_name(part));
             !matches!(part, "" | "." | "..")
                 && !part.contains('\\')
                 && !part.chars().any(char::is_control)
                 && !windows_unsafe
                 && !is_staging_name(part)
         })
+}
+
+/// Whether Windows maps `part` to a device (`NUL.txt` opens `NUL`), whatever the extension.
+/// Compiled everywhere so it is tested everywhere; only applied on Windows.
+fn is_windows_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => upper
+            .strip_prefix("COM")
+            .or_else(|| upper.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(n, "¹" | "²" | "³") || (n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+            }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_windows_device_name;
+
+    #[test]
+    fn windows_device_names_are_recognised() {
+        for part in [
+            "CON",
+            "con",
+            "Prn",
+            "aux",
+            "NUL",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "COM0",
+            "LPT0",
+            "COM¹",
+            "COM²",
+            "com³",
+            "LPT¹",
+            "LPT²",
+            "lpt³",
+            "NUL.txt",
+            "con.tar.gz",
+            "nul .txt",
+            "CONIN$",
+            "conout$",
+        ] {
+            assert!(is_windows_device_name(part), "{part:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_names_are_not_device_names() {
+        for part in [
+            "CONSOLE",
+            "console.log",
+            "icon",
+            "NULL",
+            "COM",
+            "COM10",
+            "LPT",
+            "COM⁴",
+            "AUXILIARY.txt",
+            ".con",
+            " NUL",
+            "a.CON",
+            "file.txt",
+        ] {
+            assert!(!is_windows_device_name(part), "{part:?}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn device_names_are_allowed_off_windows() {
+        assert!(super::validate_path("dir/NUL.txt"));
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -226,5 +306,13 @@ mod windows_tests {
             assert!(!validate_path(path), "{path:?}");
         }
         assert!(validate_path("dir/file.txt"));
+    }
+
+    #[test]
+    fn device_names_are_refused() {
+        for path in ["CON", "dir/nul.txt", "aux/file", "COM1.tar.gz", "lpt²"] {
+            assert!(!validate_path(path), "{path:?}");
+        }
+        assert!(validate_path("console/file.txt"));
     }
 }

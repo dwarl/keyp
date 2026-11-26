@@ -51,6 +51,8 @@ toml = "0.8"
 # Structured logging facade + subscriber (env-filter driven; see crates/observability).
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Shared, sliceable byte buffers (already pulled in by quinn) for the zero-copy receive path.
+bytes = "1"
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

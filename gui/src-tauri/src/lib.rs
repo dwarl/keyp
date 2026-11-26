@@ -6,13 +6,15 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use keyp_cli::config::{Config, TrustMode};
+use keyp_cli::display_safe;
 use keyp_cli::session::{self, SessionError, TransferEvent};
 use keyp_cli::trust::{self, Gate, TrustStore};
-use keyp_core::{prepare, CoreError, Offer, ReceiveResult, SendOutcome};
+use keyp_core::{prepare, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
@@ -74,16 +76,21 @@ struct Entry {
 
 /// A failed or interrupted transfer, by kind so the page can word it.
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Failure {
     kind: &'static str,
     message: String,
+    /// Receiving: where partial data was kept for a resume.
+    partial: Option<String>,
 }
 
 impl Failure {
     fn new(kind: &'static str, message: impl Into<String>) -> Self {
         Failure {
             kind,
-            message: message.into(),
+            // May quote a peer-supplied name.
+            message: display_safe(&message.into()),
+            partial: None,
         }
     }
 }
@@ -97,6 +104,9 @@ impl From<SessionError> for Failure {
                 "notFound",
                 "This code or key is unknown or has expired. Ask the sender for a new one.",
             ),
+            SessionError::Cancelled => {
+                Failure::new("peerCancelled", "The other side cancelled the transfer.")
+            }
             SessionError::Other(e) => Failure::new("other", format!("{e:#}")),
         }
     }
@@ -121,8 +131,46 @@ type Result<T> = std::result::Result<T, Failure>;
 struct Transfer {
     /// Fires to abandon the running transfer.
     cancel: Mutex<Option<oneshot::Sender<()>>>,
-    /// The pending answer to an incoming offer.
-    answer: Arc<Mutex<Option<std_mpsc::Sender<bool>>>>,
+    /// The incoming offer waiting for the page's answer.
+    prompt: Arc<Prompt>,
+}
+
+/// An offer shown to the user. The session blocks on it, so a cancel has to end the wait itself:
+/// dropping the transfer cannot happen while the decision blocks.
+#[derive(Default)]
+struct Prompt {
+    answer: Mutex<Option<std_mpsc::Sender<bool>>>,
+    cancelled: AtomicBool,
+}
+
+impl Prompt {
+    /// Call `show`, then wait up to `wait` for [`Prompt::answer`]. A cancel at any point, even
+    /// before the offer is shown, ends the wait with `false`.
+    fn ask(&self, show: impl FnOnce(), wait: Duration) -> bool {
+        let (tx, rx) = std_mpsc::channel();
+        *self.answer.lock().unwrap() = Some(tx);
+        // A cancel that ran before the sender was stored found nothing to answer; it set the flag.
+        if self.cancelled.load(Ordering::SeqCst) {
+            self.answer.lock().unwrap().take();
+            return false;
+        }
+        show();
+        // The connection keeps being driven by other workers while this one waits.
+        let accepted = tokio::task::block_in_place(|| rx.recv_timeout(wait)).unwrap_or(false);
+        self.answer.lock().unwrap().take();
+        accepted
+    }
+
+    fn answer(&self, accept: bool) {
+        if let Some(tx) = self.answer.lock().unwrap().take() {
+            let _ = tx.send(accept);
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.answer(false);
+    }
 }
 
 impl Transfer {
@@ -131,6 +179,7 @@ impl Transfer {
         if cancel.as_ref().is_some_and(|tx| !tx.is_closed()) {
             return Err(Failure::new("busy", "A transfer is already running."));
         }
+        self.prompt.cancelled.store(false, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         *cancel = Some(tx);
         Ok(rx)
@@ -148,14 +197,12 @@ impl Transfer {
     }
 
     fn answer(&self, accept: bool) {
-        if let Some(tx) = self.answer.lock().unwrap().take() {
-            let _ = tx.send(accept);
-        }
+        self.prompt.answer(accept);
     }
 
     fn cancel(&self) {
         // Unblock a pending offer first: the transfer cannot be dropped while it waits on the answer.
-        self.answer(false);
+        self.prompt.cancel();
         if let Some(tx) = self.cancel.lock().unwrap().take() {
             let _ = tx.send(());
         }
@@ -215,7 +262,32 @@ async fn send_by_code(
 struct Received {
     files: usize,
     bytes: u64,
-    paths: Vec<String>,
+    /// The first [`LISTED`] top-level items saved.
+    items: Vec<ReceivedItem>,
+    /// How many more items were saved than are listed.
+    more: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReceivedItem {
+    /// Where it is on disk, for `reveal`.
+    path: String,
+    /// For display only.
+    name: String,
+    is_dir: bool,
+}
+
+fn received_items(paths: &[PathBuf]) -> Vec<ReceivedItem> {
+    paths
+        .iter()
+        .take(LISTED)
+        .map(|p| ReceivedItem {
+            path: p.display().to_string(),
+            name: display_safe(&p.file_name().unwrap_or_default().to_string_lossy()),
+            is_dir: p.is_dir(),
+        })
+        .collect()
 }
 
 /// Find the sender behind a code or `kp_` key, vet it against the trust store, then receive
@@ -236,8 +308,13 @@ async fn receive_into(
     events: &Channel<UiEvent>,
     transfer: &Transfer,
 ) -> Result<Received> {
-    let answers = transfer.answer.clone();
-    transfer
+    // Before the lookup: a short code is used up by it.
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| Failure::new("usage", format!("Cannot use that folder: {e}")))?;
+    let prompt = transfer.prompt.clone();
+    let staged = Arc::new(Mutex::new(None::<PathBuf>));
+    let accepted_into = staged.clone();
+    let result = transfer
         .run(async {
             let input = input.trim();
             let config = load_config()?;
@@ -266,41 +343,37 @@ async fn receive_into(
 
             let ui = events.clone();
             let decide = move |offer: &Offer, present: u64| {
-                let (tx, rx) = std_mpsc::channel();
-                *answers.lock().unwrap() = Some(tx);
-                let _ = ui.send(UiEvent::Offer {
-                    entries: entries(offer),
-                    more: offer.files.len().saturating_sub(LISTED),
-                    files: offer.files.len(),
-                    total: offer.total_size(),
-                    present,
-                    sender,
-                    new_sender,
-                });
-                // The connection keeps being driven by other workers while this one waits.
-                let accepted =
-                    tokio::task::block_in_place(|| rx.recv_timeout(PROMPT_WAIT)).unwrap_or(false);
-                answers.lock().unwrap().take();
-                if accepted && new_sender {
-                    // Best-effort, like the CLI: a trust store write must not fail the transfer.
-                    let _ = remember_sender(&dir, fingerprint);
+                let show = || {
+                    let _ = ui.send(UiEvent::Offer {
+                        entries: entries(offer),
+                        more: offer.files.len().saturating_sub(LISTED),
+                        files: offer.files.len(),
+                        total: offer.total_size(),
+                        present,
+                        sender: display_safe(&sender),
+                        new_sender,
+                    });
+                };
+                let accepted = prompt.ask(show, PROMPT_WAIT);
+                if accepted {
+                    *accepted_into.lock().unwrap() = Some(staging_dir(out_dir, offer));
+                    if new_sender {
+                        // Best-effort, like the CLI: a trust store write must not fail the transfer.
+                        let _ = remember_sender(&dir, fingerprint);
+                    }
                 }
                 accepted
             };
 
-            std::fs::create_dir_all(out_dir)
-                .map_err(|e| Failure::new("usage", format!("Cannot use that folder: {e}")))?;
             let (tx, rx) = mpsc::unbounded_channel();
-            match forward(session::receive(&info, out_dir, decide, tx), rx, events).await? {
+            let session = session::receive(&info, out_dir, decide, |_| {}, tx);
+            match forward(session, rx, events).await? {
                 ReceiveResult::Rejected => Err(Failure::new("declined", "Declined.")),
                 ReceiveResult::Completed { offer, paths } => Ok(Received {
                     files: offer.files.len(),
                     bytes: offer.total_size(),
-                    paths: paths
-                        .iter()
-                        .take(LISTED)
-                        .map(|p| p.display().to_string())
-                        .collect(),
+                    items: received_items(&paths),
+                    more: paths.len().saturating_sub(LISTED),
                 }),
                 ReceiveResult::HashMismatch { name, .. } => Err(Failure::new(
                     "mismatch",
@@ -308,7 +381,15 @@ async fn receive_into(
                 )),
             }
         })
-        .await
+        .await;
+    result.map_err(|mut failure| {
+        // As the CLI says: what is left on disk, so the user knows a retry resumes.
+        let staged = staged.lock().unwrap().take();
+        failure.partial = staged
+            .filter(|dir| dir.join("data").is_dir())
+            .map(|dir| display_safe(&dir.display().to_string()));
+        failure
+    })
 }
 
 /// Accept or decline the offer the page is showing.
@@ -329,7 +410,7 @@ fn entries(offer: &Offer) -> Vec<Entry> {
         .iter()
         .take(LISTED)
         .map(|f| Entry {
-            name: f.name.clone(),
+            name: display_safe(&f.name),
             size: f.size,
         })
         .collect()
@@ -436,7 +517,7 @@ async fn inspect(paths: Vec<PathBuf>) -> Vec<Item> {
                     return None;
                 };
                 Some(Item {
-                    name: path.file_name()?.to_string_lossy().into_owned(),
+                    name: display_safe(&path.file_name()?.to_string_lossy()),
                     path: path.to_string_lossy().into_owned(),
                     is_dir: meta.is_dir(),
                     files,
@@ -477,11 +558,37 @@ struct Settings {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsView {
+    /// What `config.toml` holds, which is what Save writes back.
     settings: Settings,
     /// A `KEYP_*` variable overrides what is saved.
     env_override: bool,
+    /// Both endpoints are known, from the environment or the file.
+    ready: bool,
     fingerprint: String,
     download_dir: String,
+}
+
+impl Settings {
+    fn from_file(config: &Config) -> Self {
+        Settings {
+            relay_url: config.relay_url.clone().unwrap_or_default(),
+            discovery_url: config.discovery_url.clone().unwrap_or_default(),
+            strict: config.trust_mode == TrustMode::Strict,
+        }
+    }
+
+    fn to_config(&self) -> Config {
+        let non_empty = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        Config {
+            relay_url: non_empty(&self.relay_url),
+            discovery_url: non_empty(&self.discovery_url),
+            trust_mode: if self.strict {
+                TrustMode::Strict
+            } else {
+                TrustMode::Tofu
+            },
+        }
+    }
 }
 
 /// The `config.toml` shape `keyp_cli::config::Config` reads.
@@ -498,13 +605,11 @@ struct ConfigFile<'a> {
 fn get_settings() -> Result<SettingsView> {
     let config = load_config()?;
     let env_set = |name| std::env::var(name).is_ok_and(|v| !v.is_empty());
+    let ready = |url: anyhow::Result<String>| url.is_ok_and(|u| !u.trim().is_empty());
     Ok(SettingsView {
-        settings: Settings {
-            relay_url: config.relay_url().unwrap_or_default(),
-            discovery_url: config.discovery_url().unwrap_or_default(),
-            strict: config.trust_mode == TrustMode::Strict,
-        },
+        settings: Settings::from_file(&config),
         env_override: env_set("KEYP_RELAY_URL") || env_set("KEYP_DISCOVERY_URL"),
+        ready: ready(config.relay_url()) && ready(config.discovery_url()),
         fingerprint: keyp_cli::identity_store::load_or_generate()?.fingerprint(),
         download_dir: download_dir().display().to_string(),
     })
@@ -512,12 +617,10 @@ fn get_settings() -> Result<SettingsView> {
 
 #[tauri::command]
 fn save_settings(settings: Settings) -> Result<()> {
-    fn non_empty(s: &str) -> Option<&str> {
-        Some(s.trim()).filter(|s| !s.is_empty())
-    }
+    let config = settings.to_config();
     let file = ConfigFile {
-        relay_url: non_empty(&settings.relay_url),
-        discovery_url: non_empty(&settings.discovery_url),
+        relay_url: config.relay_url.as_deref(),
+        discovery_url: config.discovery_url.as_deref(),
         trust_mode: if settings.strict { "strict" } else { "tofu" },
     };
     let text = toml::to_string(&file).map_err(anyhow::Error::from)?;
@@ -534,11 +637,12 @@ struct CheckView {
     detail: String,
 }
 
-/// Run the `keyp doctor` checks against the saved settings.
+/// Run the `keyp doctor` endpoint checks against the settings on screen, without saving them.
+/// As for a transfer, a `KEYP_*` variable wins over them.
 #[tauri::command]
-async fn check_connection() -> Vec<CheckView> {
+async fn check_connection(settings: Settings) -> Vec<CheckView> {
     use keyp_cli::doctor::Status;
-    keyp_cli::doctor::run()
+    keyp_cli::doctor::run_for(settings.to_config(), "settings")
         .await
         .checks
         .into_iter()
@@ -656,6 +760,63 @@ mod tests {
         (task, code, transfer, seen)
     }
 
+    #[test]
+    fn a_cancel_before_the_offer_is_shown_ends_the_wait() {
+        let prompt = Prompt::default();
+        prompt.cancel();
+        let started = Instant::now();
+        let mut shown = false;
+
+        let accepted = prompt.ask(|| shown = true, Duration::from_secs(5));
+
+        assert!(!accepted && !shown);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(prompt.answer.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_answer_ends_the_wait() {
+        let prompt = Arc::new(Prompt::default());
+        let answering = prompt.clone();
+        assert!(prompt.ask(move || answering.answer(true), Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn peer_names_are_shown_without_control_or_bidi_characters() {
+        let offer = Offer {
+            files: vec![file_entry("photo\u{202E}gpj.exe"), file_entry("a\x1b[2Jb")],
+            dirs: Vec::new(),
+        };
+        let names: Vec<String> = entries(&offer).into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["photogpj.exe", "a[2Jb"]);
+        assert_eq!(
+            offer.files[0].name, "photo\u{202E}gpj.exe",
+            "the offer itself is untouched"
+        );
+    }
+
+    fn file_entry(name: &str) -> keyp_wire::FileEntry {
+        keyp_wire::FileEntry {
+            name: name.into(),
+            size: 1,
+            hash: [0; 32],
+        }
+    }
+
+    #[test]
+    fn settings_come_from_the_file_and_blank_fields_are_unset() {
+        let config = Config {
+            relay_url: Some("file-relay:1".into()),
+            ..Config::default()
+        };
+        let settings = Settings::from_file(&config);
+        assert_eq!(settings.relay_url, "file-relay:1");
+        assert_eq!(settings.discovery_url, "");
+        let back = settings.to_config();
+        assert_eq!(back.relay_url.as_deref(), Some("file-relay:1"));
+        assert_eq!(back.discovery_url, None);
+    }
+
     // One test, because the endpoints and config dir are process-wide environment variables.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_window_backend_sends_receives_declines_and_cancels() {
@@ -677,12 +838,36 @@ mod tests {
         std::env::set_var("KEYP_RELAY_URL", relay_addr.to_string());
         std::env::set_var("KEYP_DISCOVERY_URL", discovery_addr.to_string());
 
+        // Settings show the file's own values; Check does not write them.
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let file = "relay_url = \"file-relay:1\"\ndiscovery_url = \"file-discovery:2\"\n";
+        std::fs::write(config_dir.join("config.toml"), file).unwrap();
+        let view = get_settings().unwrap();
+        assert_eq!(view.settings.relay_url, "file-relay:1");
+        assert_eq!(view.settings.discovery_url, "file-discovery:2");
+        assert!(view.env_override && view.ready);
+        let checks = check_connection(Settings {
+            relay_url: "typed-relay:3".into(),
+            discovery_url: String::new(),
+            strict: true,
+        })
+        .await;
+        assert!(checks.iter().any(|c| c.name == "relay reachable" && c.ok));
+        assert_eq!(
+            std::fs::read_to_string(config_dir.join("config.toml")).unwrap(),
+            file,
+            "Check must not save"
+        );
+
         let folder = dir.path().join("src/album");
         std::fs::create_dir_all(folder.join("sub")).unwrap();
         std::fs::write(folder.join("a.txt"), b"hello").unwrap();
         std::fs::write(folder.join("sub/b.bin"), vec![7u8; 300_000]).unwrap();
         let single = dir.path().join("src/note.md");
         std::fs::write(&single, b"# note").unwrap();
+        let big = dir.path().join("src/big.bin");
+        std::fs::write(&big, vec![9u8; 48 * 1024 * 1024]).unwrap();
 
         // 1. Accepted: a folder and a file arrive intact.
         let (send, code, _, sent_events) = start_send(vec![folder.clone(), single.clone()]).await;
@@ -705,6 +890,13 @@ mod tests {
             vec![7u8; 300_000]
         );
         assert_eq!(std::fs::read(out.join("note.md")).unwrap(), b"# note");
+        let listed: Vec<(&str, bool)> = received
+            .items
+            .iter()
+            .map(|i| (i.name.as_str(), i.is_dir))
+            .collect();
+        assert_eq!(listed, [("album", true), ("note.md", false)]);
+        assert_eq!(received.more, 0);
         let sent_types = types(&sent_events);
         for t in [
             "prepared",
@@ -789,7 +981,57 @@ mod tests {
         assert!(matches!(result.unwrap_err().kind, "cancelled" | "declined"));
         let _ = tokio::time::timeout(Duration::from_secs(15), send).await;
 
-        // 5. Only one transfer at a time.
+        // 5. An unusable folder is refused before the code is used up.
+        let (send, code, _, _) = start_send(vec![single.clone()]).await;
+        let (events, _) = page(|_| {});
+        let blocked = dir.path().join("src/note.md/inside");
+        let refused = receive_into(&code, &blocked, &events, &Transfer::default())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, "usage");
+        let receiver = Arc::new(Transfer::default());
+        let answering = receiver.clone();
+        let (events, _) = page(move |e| {
+            if e["type"] == "offer" {
+                answering.answer(true);
+            }
+        });
+        let out = dir.path().join("out5");
+        receive_into(&code, &out, &events, &receiver)
+            .await
+            .expect("the code still works");
+        send.await.unwrap().unwrap();
+
+        // 6. Cancelled mid-transfer: the sender is told it was a cancel, the partial data stays.
+        let (send, code, _, _) = start_send(vec![big.clone()]).await;
+        let receiver = Arc::new(Transfer::default());
+        let handle = receiver.clone();
+        let (events, _) = page(move |e| {
+            if e["type"] == "offer" {
+                handle.answer(true);
+            } else if e["type"] == "progress" && e["done"].as_u64() > Some(0) {
+                handle.cancel();
+            }
+        });
+        let out = dir.path().join("out6");
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(20),
+            receive_into(&code, &out, &events, &receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(cancelled.kind, "cancelled");
+        let partial = cancelled.partial.expect("partial data is reported");
+        assert!(Path::new(&partial).join("data").is_dir());
+        let sender_saw = tokio::time::timeout(Duration::from_secs(10), send)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(sender_saw.kind, "peerCancelled");
+
+        // 7. Only one transfer at a time.
         let (send, _code, sender, _) = start_send(vec![single.clone()]).await;
         let (events, _) = page(|_| {});
         let busy = send_by_code(vec![single.clone()], &events, &sender)

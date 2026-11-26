@@ -7,6 +7,14 @@ const TAG_DATA: u8 = 0x01;
 const TAG_PING: u8 = 0x02;
 const TAG_PONG: u8 = 0x03;
 
+/// Length of the direct `Data` header (the tag byte).
+pub const DATA_HEADER_LEN: usize = 1;
+
+/// Whether `bytes` is a direct `Data` frame (payload at `bytes[DATA_HEADER_LEN..]`).
+pub fn is_data(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&TAG_DATA)
+}
+
 /// A datagram received on the direct path, classified by its 1-byte tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectFrame {
@@ -77,6 +85,15 @@ mod tests {
             decode(&encode_pong(&[9])).unwrap(),
             DirectFrame::Pong(vec![9])
         );
+    }
+
+    #[test]
+    fn is_data_matches_decode() {
+        assert!(is_data(&encode_data(&[1, 2])));
+        assert!(is_data(&encode_data(&[])));
+        assert!(!is_data(&encode_ping(&[1])));
+        assert!(!is_data(&encode_pong(&[1])));
+        assert!(!is_data(&[]));
     }
 
     #[test]

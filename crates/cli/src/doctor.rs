@@ -93,13 +93,14 @@ fn check_endpoint(
     env_name: &str,
     env_value: Option<String>,
     config_value: Option<String>,
+    source: &str,
 ) -> (Check, Option<String>) {
     match env_value.filter(|s| !s.is_empty()) {
         Some(v) => (Check::ok(label, format!("{v} (env {env_name})")), Some(v)),
-        None => match config_value {
-            Some(v) => (Check::ok(label, format!("{v} (config.toml)")), Some(v)),
+        None => match config_value.filter(|s| !s.is_empty()) {
+            Some(v) => (Check::ok(label, format!("{v} ({source})")), Some(v)),
             None => (
-                Check::fail(label, format!("not set ({env_name} or config.toml)")),
+                Check::fail(label, format!("not set ({env_name} or {source})")),
                 None,
             ),
         },
@@ -222,18 +223,46 @@ pub async fn run_with_timeout(timeout: Duration) -> Report {
             crate::config::Config::default()
         }
     };
+    report
+        .checks
+        .extend(endpoint_checks(config, "config.toml", env_var, timeout).await);
+    report
+}
+
+/// The checks for `config`'s endpoints only, without reading or writing `config.toml`: for a
+/// frontend testing settings it has not saved. `source` names where `config` came from.
+/// Environment variables still win, as they would for a transfer.
+pub async fn run_for(config: crate::config::Config, source: &str) -> Report {
+    Report {
+        checks: endpoint_checks(config, source, env_var, NET_CHECK_TIMEOUT).await,
+    }
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+async fn endpoint_checks(
+    config: crate::config::Config,
+    source: &str,
+    env: impl Fn(&str) -> Option<String>,
+    timeout: Duration,
+) -> Vec<Check> {
+    let mut report = Report::default();
     let (disc_check, disc_url) = check_endpoint(
         "discovery endpoint",
         "KEYP_DISCOVERY_URL",
-        std::env::var("KEYP_DISCOVERY_URL").ok(),
+        env("KEYP_DISCOVERY_URL"),
         config.discovery_url,
+        source,
     );
     report.checks.push(disc_check);
     let (relay_check, relay_url) = check_endpoint(
         "relay endpoint",
         "KEYP_RELAY_URL",
-        std::env::var("KEYP_RELAY_URL").ok(),
+        env("KEYP_RELAY_URL"),
         config.relay_url,
+        source,
     );
     report.checks.push(relay_check);
 
@@ -269,7 +298,7 @@ pub async fn run_with_timeout(timeout: Duration) -> Report {
             .push(Check::skip("relay reachable", "no relay address")),
     }
 
-    report
+    report.checks
 }
 
 /// Push a `DNS <which>` check; on success return the resolved address, else push a skip-or-fail and
@@ -325,7 +354,7 @@ mod tests {
 
     #[test]
     fn check_endpoint_env_wins_over_config() {
-        let (c, v) = check_endpoint("ep", "X", Some("e".into()), Some("c".into()));
+        let (c, v) = check_endpoint("ep", "X", Some("e".into()), Some("c".into()), "config.toml");
         assert_eq!(c.status, Status::Ok);
         assert!(c.detail.contains("env X"));
         assert_eq!(v.as_deref(), Some("e"));
@@ -333,7 +362,7 @@ mod tests {
 
     #[test]
     fn check_endpoint_falls_back_to_config() {
-        let (c, v) = check_endpoint("ep", "X", None, Some("c".into()));
+        let (c, v) = check_endpoint("ep", "X", None, Some("c".into()), "config.toml");
         assert_eq!(c.status, Status::Ok);
         assert!(c.detail.contains("config.toml"));
         assert_eq!(v.as_deref(), Some("c"));
@@ -341,15 +370,48 @@ mod tests {
 
     #[test]
     fn check_endpoint_empty_env_falls_back_to_config() {
-        let (_, v) = check_endpoint("ep", "X", Some(String::new()), Some("c".into()));
+        let (_, v) = check_endpoint("ep", "X", Some(String::new()), Some("c".into()), "x");
         assert_eq!(v.as_deref(), Some("c"));
     }
 
     #[test]
     fn check_endpoint_neither_fails() {
-        let (c, v) = check_endpoint("ep", "X", None, None);
+        let (c, v) = check_endpoint("ep", "X", None, None, "x");
         assert!(matches!(c.status, Status::Fail(_)));
         assert!(v.is_none());
+        let (c, _) = check_endpoint("ep", "X", None, Some(String::new()), "x");
+        assert!(
+            matches!(c.status, Status::Fail(_)),
+            "an empty value is unset"
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_checks_use_the_given_config_and_name_its_source() {
+        let config = crate::config::Config {
+            relay_url: Some("127.0.0.1:1".into()),
+            discovery_url: Some("127.0.0.1:1".into()),
+            ..Default::default()
+        };
+
+        let checks =
+            endpoint_checks(config, "settings", |_| None, Duration::from_millis(100)).await;
+
+        let detail = |name| {
+            checks
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.detail.clone())
+        };
+        assert_eq!(
+            detail("relay endpoint").as_deref(),
+            Some("127.0.0.1:1 (settings)")
+        );
+        assert_eq!(
+            detail("discovery endpoint").as_deref(),
+            Some("127.0.0.1:1 (settings)")
+        );
+        assert!(checks.iter().all(|c| c.name != "identity"));
     }
 
     #[tokio::test]
