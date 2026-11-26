@@ -6,6 +6,8 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-26
+
 ### Added
 - **Folders and multiple files.** `keyp send` takes any number of files and directories. Everything
   is hashed before the key is shown, and received all or nothing.
@@ -15,8 +17,8 @@ All notable changes to keyp are documented here. The format is based on
   minutes.
 
 ### Changed
-- **Breaking:** transfer protocol version 2. Both peers must run the same version; the relay and
-  relay is unaffected.
+- **Breaking:** transfer protocol version 2. Both peers must run 0.2.0: 0.1.x cannot
+  exchange files with it. The relay is unaffected.
 - Keys and short codes are valid for 10 minutes (were 5 and about 2). **Redeploy the discovery
   server before upgrading clients:** an old server closes codes after 2 minutes and may reject the
   longer key records.
