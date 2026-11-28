@@ -15,6 +15,9 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    env:
+      # Job-level so step `if:` can see it (secrets are not allowed in `if:`).
+      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +48,39 @@ jobs:
 
       - name: Build
         run: cargo build --release -p keyp --target ${{ matrix.target }}
+
+      # macOS: sign with the Developer ID certificate and notarize, so Gatekeeper accepts the
+      # downloaded binary. Skipped (unsigned build) when the signing secrets are not configured.
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          BIN="target/${{ matrix.target }}/release/keyp"
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+          echo "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/api_key.p8"
+          ditto -c -k --keepParent "$BIN" "$RUNNER_TEMP/keyp-notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/keyp-notarize.zip" \
+            --key "$RUNNER_TEMP/api_key.p8" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
+            --wait --timeout 30m
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/api_key.p8"
 
       - name: Package (unix)
         if: matrix.os != 'windows-latest'
@@ -105,12 +141,15 @@ jobs:
           # Tags like v0.3.1-rc1 are test builds: publish them as pre-releases, never as Latest.
           prerelease: ${{ contains(github.ref_name, '-') }}
 
-  # Desktop app installers, attached to the release the job above created. Unsigned for now:
-  # macOS Gatekeeper and Windows SmartScreen will warn until code signing is added.
+  # Desktop app installers, attached to the release the job above created. macOS builds are
+  # signed and notarized when the APPLE_* secrets exist; Windows is unsigned (SmartScreen warns).
   gui:
     name: desktop app ${{ matrix.name }}
     needs: release
     runs-on: ${{ matrix.os }}
+    env:
+      # Job-level so step `if:` can see it (secrets are not allowed in `if:`).
+      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -151,10 +190,25 @@ jobs:
         working-directory: gui
         run: npm ci
 
+      - name: Write the App Store Connect API key (macOS)
+        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
+        shell: bash
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          echo "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/api_key.p8"
+          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/api_key.p8" >> "$GITHUB_ENV"
+
       - name: Build and attach installers
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Tauri signs + notarizes the .app/.dmg when these are set (macOS runner only).
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_API_KEY: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
         with:
           projectPath: gui
           tagName: ${{ github.ref_name }}
