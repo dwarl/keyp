@@ -6,6 +6,28 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-26
+
+### Added
+- **Desktop app** (`gui/`, Tauri) for macOS and Linux: send files and folders by short code,
+  receive with an accept/decline screen, see whether the transfer is direct or relayed, and set the
+  relay and discovery servers in Settings (saved to the same `config.toml` the CLI reads).
+- `keyp_cli::session`: the transfer sessions (send by key or code, receive, direct mode) as a
+  library API with progress events, shared by the CLI and the desktop app.
+
+### Changed
+- A transfer cancelled by one side reaches the other as a cancel, not a network error (exit code 3,
+  as before). A cancelled `send` unpublishes its key right away instead of leaving it until expiry.
+- A sender waiting for a code to be used polls the discovery server less often after the first
+  30 seconds (500 ms, backing off to 5 s).
+- Peer names shown to the user also have bidirectional-formatting characters removed.
+
+### Fixed
+- On Windows, peer paths using device names (`CON`, `NUL.txt`, `com1.tar.gz`, …) are refused up
+  front instead of failing late.
+- The relay path no longer allocates per datagram, and drops an oversized datagram instead of
+  delivering it truncated.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added
@@ -74,7 +96,9 @@ First tagged release: a working secure 1:1 peer-to-peer file transfer CLI.
   directed AEAD keys, server availability under hostile handshakes, bounded reads, atomic verified
   receive, private-key file permissions, and sanitized terminal output.
 
-[Unreleased]: https://github.com/dwarl/keyp/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/dwarl/keyp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/dwarl/keyp/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/dwarl/keyp/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/dwarl/keyp/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/dwarl/keyp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/dwarl/keyp/releases/tag/v0.1.0
