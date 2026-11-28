@@ -16,7 +16,7 @@ use keyp_wire::{decode, encode, is_compatible, ControlMessage, PROTOCOL_VERSION}
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 mod manifest;
-pub use manifest::{prepare, Offer, Source};
+pub use manifest::{prepare, prepare_with_progress, Offer, Source};
 mod staging;
 use manifest::{validate_path, MAX_ENTRIES, MAX_PATH_BYTES};
 pub use staging::staging_dir;
@@ -46,6 +46,12 @@ pub enum CoreError {
     /// The staging directory holds something an earlier receive could not have written.
     #[error("unexpected content in {0}; remove it and try again")]
     UnsafeStaging(PathBuf),
+    /// A source file changed while it was being sent.
+    #[error("source file changed during send: {0}")]
+    SourceChanged(PathBuf),
+    /// The files were saved, but the final confirmation did not reach the sender.
+    #[error("the files were saved, but the sender may not have seen the confirmation: {0}")]
+    NotConfirmed(io::Error),
     /// A local source cannot be offered (missing, unreadable, unsupported name, too many files).
     #[error("{0}")]
     Source(String),
@@ -151,10 +157,7 @@ where
             let want = remaining.min(buf.len() as u64) as usize;
             let n = file.read(&mut buf[..want]).await?;
             if n == 0 {
-                return Err(CoreError::Protocol(format!(
-                    "source file changed during send: {}",
-                    path.display()
-                )));
+                return Err(CoreError::SourceChanged(path.clone()));
             }
             send.write_all(&buf[..n]).await?;
             sent += n as u64;
@@ -395,7 +398,12 @@ where
         return Err(CoreError::DestinationExists(taken));
     }
     let paths = staging.publish(out_dir, &offer.top_level())?;
-    write_message(send, &ControlMessage::Complete).await?;
+    write_message(send, &ControlMessage::Complete)
+        .await
+        .map_err(|e| match e {
+            CoreError::Io(e) => CoreError::NotConfirmed(e),
+            e => e,
+        })?;
     Ok(ReceiveResult::Completed { offer, paths })
 }
 

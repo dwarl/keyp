@@ -9,7 +9,7 @@ authors.workspace = true
 [dependencies]
 keyp-wire = { path = "../wire" }
 tokio = { workspace = true, features = ["io-util", "fs"] }
-blake3.workspace = true
+blake3 = { workspace = true, features = ["rayon"] }
 anyhow.workspace = true
 thiserror.workspace = true
 

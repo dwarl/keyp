@@ -9,6 +9,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -90,6 +91,9 @@ pub enum SessionError {
     /// The peer abandoned the transfer on purpose.
     #[error("the other side cancelled the transfer")]
     Cancelled,
+    /// The connection broke after the offer was accepted; what arrived is kept for a resume.
+    #[error("{}", connection_lost_message(*sending))]
+    ConnectionLost { sending: bool },
     #[error("{0:#}")]
     Other(anyhow::Error),
 }
@@ -104,15 +108,25 @@ impl From<CoreError> for SessionError {
     fn from(e: CoreError) -> Self {
         match e {
             // A failure once bytes are flowing is, to the user, a network failure.
-            CoreError::Io(_) | CoreError::Protocol(_) | CoreError::IncompatibleVersion(_) => {
-                SessionError::Network(anyhow::Error::new(e))
-            }
+            CoreError::Io(_)
+            | CoreError::Protocol(_)
+            | CoreError::IncompatibleVersion(_)
+            | CoreError::NotConfirmed(_) => SessionError::Network(anyhow::Error::new(e)),
             CoreError::PeerReported(_) => SessionError::Other(anyhow::Error::new(e)),
             CoreError::DestinationExists(_)
             | CoreError::Busy(_)
             | CoreError::UnsafeStaging(_)
+            | CoreError::SourceChanged(_)
             | CoreError::Source(_) => SessionError::Usage(e.to_string()),
         }
+    }
+}
+
+fn connection_lost_message(sending: bool) -> &'static str {
+    if sending {
+        "the connection to the other side was lost during the transfer. What arrived is kept \u{2014} send the same files again and receive into the same folder to resume."
+    } else {
+        "the connection to the other side was lost during the transfer. What arrived is kept \u{2014} receive again into the same folder to resume."
     }
 }
 
@@ -291,9 +305,16 @@ pub async fn send_direct(
         .await
         .map_err(SessionError::Network)?;
     let mut streams = Streams::new(&connection, tx, rx);
-    let outcome = send_files(&mut streams.tx, &mut streams.rx, source, progress(&events)).await;
+    let started = AtomicBool::new(false);
+    let outcome = send_files(
+        &mut streams.tx,
+        &mut streams.rx,
+        source,
+        progress(&events, &started),
+    )
+    .await;
     streams.armed = false;
-    let outcome = peer_cancel(&connection, outcome).await;
+    let outcome = peer_cancel(&connection, outcome, &started, true).await;
     await_recipient(&connection, &outcome, &events).await;
     connection.close();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
@@ -315,11 +336,18 @@ async fn serve_one_transfer(
         .await
         .map_err(SessionError::Network)?;
     let mut streams = Streams::new(&connection, tx, rx);
-    let outcome = send_files(&mut streams.tx, &mut streams.rx, source, progress(events)).await;
+    let started = AtomicBool::new(false);
+    let outcome = send_files(
+        &mut streams.tx,
+        &mut streams.rx,
+        source,
+        progress(events, &started),
+    )
+    .await;
     drop(watcher);
     streams.armed = false;
     // Before our own close, which replaces the peer's close reason.
-    let outcome = peer_cancel(&connection, outcome).await;
+    let outcome = peer_cancel(&connection, outcome, &started, true).await;
     await_recipient(&connection, &outcome, events).await;
     // Close on every outcome: a receiver that refused or failed is waiting for this, so that what
     // it told us is delivered before either side tears down (B10, B27).
@@ -373,9 +401,12 @@ impl Drop for Streams<'_> {
 
 /// A transfer that broke because the peer cancelled it is reported as such. When only the
 /// connection close says so, it can arrive a moment after the stream broke, so wait briefly.
+/// Any other stream failure once the offer was accepted (`started`) is a lost connection.
 async fn peer_cancel<T>(
     connection: &Connection,
     result: std::result::Result<T, CoreError>,
+    started: &AtomicBool,
+    sending: bool,
 ) -> Result<T> {
     match &result {
         Err(CoreError::Io(e)) if keyp_transport::is_peer_cancel(e) => {
@@ -389,7 +420,19 @@ async fn peer_cancel<T>(
         }
         _ => {}
     }
-    Ok(result?)
+    result.map_err(|e| classify(e, started.load(Ordering::Relaxed), sending))
+}
+
+/// Map a failed transfer; `started` means the offer was accepted.
+fn classify(e: CoreError, started: bool, sending: bool) -> SessionError {
+    match e {
+        // OS-coded I/O errors are local (disk full, permissions); only stream errors are lost links.
+        CoreError::Io(ref io) if started && io.raw_os_error().is_none() => {
+            SessionError::ConnectionLost { sending }
+        }
+        CoreError::Protocol(_) if started => SessionError::ConnectionLost { sending },
+        e => e.into(),
+    }
 }
 
 /// Wait up to `wait` for the receiver to connect.
@@ -485,12 +528,13 @@ pub async fn receive(
     let watcher = spawn_path_watcher(magic, events.clone());
     let (tx, rx) = connection.open_bi().await.map_err(SessionError::Network)?;
     let mut streams = Streams::new(&connection, tx, rx);
+    let started = AtomicBool::new(false);
     let result = receive_files(
         &mut streams.tx,
         &mut streams.rx,
         out,
         decide,
-        progress(&events),
+        progress(&events, &started),
     )
     .await;
     drop(watcher);
@@ -513,7 +557,7 @@ pub async fn receive(
         }
     }
     await_sender_close(&connection, &mut streams.tx, &result).await;
-    peer_cancel(&connection, result).await
+    peer_cancel(&connection, result, &started, false).await
 }
 
 /// Dev/LAN mode: connect straight to a sender at `addr` and receive into `out`. The sender's
@@ -533,12 +577,13 @@ pub async fn receive_direct(
     );
     let (tx, rx) = connection.open_bi().await.map_err(SessionError::Network)?;
     let mut streams = Streams::new(&connection, tx, rx);
+    let started = AtomicBool::new(false);
     let result = receive_files(
         &mut streams.tx,
         &mut streams.rx,
         out,
         decide,
-        progress(&events),
+        progress(&events, &started),
     )
     .await;
     streams.armed = false;
@@ -547,7 +592,7 @@ pub async fn receive_direct(
         contact::receiver_decline(&connection).await;
     }
     await_sender_close(&connection, &mut streams.tx, &result).await;
-    peer_cancel(&connection, result).await
+    peer_cancel(&connection, result, &started, false).await
 }
 
 /// When our last message is a verdict (done, refused, mismatch, can't store), wait for the sender
@@ -563,7 +608,8 @@ async fn await_sender_close(
         Err(CoreError::Io(_)
             | CoreError::Protocol(_)
             | CoreError::IncompatibleVersion(_)
-            | CoreError::PeerReported(_))
+            | CoreError::PeerReported(_)
+            | CoreError::NotConfirmed(_))
     ) {
         return;
     }
@@ -573,9 +619,17 @@ async fn await_sender_close(
 
 // ---- shared -----------------------------------------------------------------------------------
 
-fn progress(events: &UnboundedSender<TransferEvent>) -> impl FnMut(u64) {
+/// Core reports progress for the first time right after Accept, so the first call marks the
+/// transfer as started.
+fn progress<'a>(
+    events: &UnboundedSender<TransferEvent>,
+    started: &'a AtomicBool,
+) -> impl FnMut(u64) + 'a {
     let events = events.clone();
-    move |n| emit(&events, TransferEvent::Progress(n))
+    move |n| {
+        started.store(true, Ordering::Relaxed);
+        emit(&events, TransferEvent::Progress(n))
+    }
 }
 
 /// Stops the path watcher when dropped, including when the session itself is dropped.
@@ -667,6 +721,64 @@ mod tests {
             Err(SessionError::Network(e)) => assert!(e.to_string().contains("no receiver")),
             _ => panic!("expected a network error"),
         }
+    }
+
+    fn io() -> CoreError {
+        CoreError::Io(std::io::Error::other("reset"))
+    }
+
+    #[test]
+    fn late_failure_is_connection_lost() {
+        for sending in [true, false] {
+            let e = classify(io(), true, sending);
+            assert!(matches!(e, SessionError::ConnectionLost { sending: s } if s == sending));
+        }
+        assert!(classify(CoreError::Protocol("x".into()), true, false)
+            .to_string()
+            .contains("receive again"));
+        assert!(classify(io(), true, true)
+            .to_string()
+            .contains("send the same files again"));
+        // Other classes stay as they were.
+        assert!(matches!(
+            classify(CoreError::PeerReported("x".into()), true, true),
+            SessionError::Other(_)
+        ));
+        assert!(matches!(
+            classify(CoreError::Busy("x".into()), true, false),
+            SessionError::Usage(_)
+        ));
+    }
+
+    #[test]
+    fn local_failures_stay_visible() {
+        let disk_full = CoreError::Io(std::io::Error::from_raw_os_error(28));
+        assert!(matches!(
+            classify(disk_full, true, false),
+            SessionError::Network(_)
+        ));
+        let changed = CoreError::SourceChanged("a".into());
+        assert!(matches!(
+            classify(changed, true, true),
+            SessionError::Usage(_)
+        ));
+        let unconfirmed = CoreError::NotConfirmed(std::io::Error::other("x"));
+        assert!(matches!(
+            classify(unconfirmed, true, false),
+            SessionError::Network(_)
+        ));
+    }
+
+    #[test]
+    fn early_failure_keeps_old_message() {
+        assert!(matches!(
+            classify(io(), false, true),
+            SessionError::Network(_)
+        ));
+        assert!(matches!(
+            classify(CoreError::Protocol("x".into()), false, false),
+            SessionError::Network(_)
+        ));
     }
 
     #[test]

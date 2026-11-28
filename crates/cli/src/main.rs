@@ -10,15 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use keyp_cli::contact::{self, ShareOverride};
 use keyp_cli::display_safe;
 use keyp_cli::identity_store::load_or_generate;
+use keyp_cli::rate::RateMeter;
 use keyp_cli::session::{self, SessionError, TransferEvent};
-use keyp_core::{prepare, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome, Source};
+use keyp_core::{
+    prepare_with_progress, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome, Source,
+};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 /// How long the receiver has to answer the accept prompt.
@@ -124,6 +127,7 @@ enum ConfigAction {
 enum CliError {
     Usage(String),          // 2 — bad invocation / missing configuration
     Network(anyhow::Error), // 3 — relay/discovery/peer unreachable
+    ConnectionLost(String), // 3 — the connection broke after the offer was accepted
     Verification,           // 4 — received bytes failed the BLAKE3 check
     Declined,               // 5 — receiver declined the transfer
     NotFound,               // 6 — key not found or expired
@@ -135,7 +139,7 @@ impl CliError {
         match self {
             CliError::Other(_) => 1,
             CliError::Usage(_) => 2,
-            CliError::Network(_) => 3,
+            CliError::Network(_) | CliError::ConnectionLost(_) => 3,
             CliError::Verification => 4,
             CliError::Declined => 5,
             CliError::NotFound => 6,
@@ -147,6 +151,7 @@ impl CliError {
             // May quote a peer-supplied name (e.g. a destination that already exists).
             CliError::Usage(m) => format!("usage: {}", display_safe(m)),
             CliError::Network(e) => format!("network error: {}", display_safe(&format!("{e:#}"))),
+            CliError::ConnectionLost(m) => m.clone(),
             CliError::Verification => {
                 "integrity check failed: the received file did not match its hash".to_string()
             }
@@ -174,6 +179,7 @@ impl From<SessionError> for CliError {
             SessionError::Cancelled => {
                 CliError::Network(anyhow::anyhow!("the other side cancelled the transfer"))
             }
+            e @ SessionError::ConnectionLost { .. } => CliError::ConnectionLost(e.to_string()),
             SessionError::Other(e) => CliError::Other(e),
         }
     }
@@ -367,42 +373,89 @@ async fn drive<T>(
 }
 
 /// The progress bar, created when the bytes start to flow, and the latest path label.
-#[derive(Default)]
 struct Bar {
     bar: Option<indicatif::ProgressBar>,
     path: Option<&'static str>,
+    total: u64,
+    meter: RateMeter,
+    stats: String,
+    stats_at: Option<Instant>,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self {
+            bar: None,
+            path: None,
+            total: 0,
+            meter: RateMeter::new(Duration::from_secs(10), Duration::from_secs(3)),
+            stats: String::new(),
+            stats_at: None,
+        }
+    }
+}
+
+fn fmt_eta(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
 }
 
 impl Bar {
-    /// Show transferred/total, speed, ETA, and the path label.
+    /// Show transferred/total, a steady average speed and ETA, and the path label.
     fn start(&mut self, total: u64) {
         let pb = indicatif::ProgressBar::new(total);
         pb.set_style(
-            indicatif::ProgressStyle::with_template(
-                "{bar:30} {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta}) {msg}",
-            )
-            .expect("valid template")
-            .progress_chars("=>-"),
+            indicatif::ProgressStyle::with_template("{bar:30} {bytes}/{total_bytes} {msg}")
+                .expect("valid template")
+                .progress_chars("=>-"),
         );
-        if let Some(label) = self.path {
-            pb.set_message(label);
-        }
+        self.total = total;
         self.bar = Some(pb);
+        self.refresh_message();
+    }
+
+    fn refresh_message(&self) {
+        let Some(pb) = &self.bar else { return };
+        let mut parts = Vec::new();
+        if !self.stats.is_empty() {
+            parts.push(self.stats.as_str());
+        }
+        if let Some(label) = self.path {
+            parts.push(label);
+        }
+        pb.set_message(parts.join(" "));
     }
 
     fn set_path(&mut self, direct: bool) {
-        let label = if direct {
+        self.path = Some(if direct {
             "path: direct"
         } else {
             "path: relayed"
-        };
-        self.path = Some(label);
-        if let Some(pb) = &self.bar {
-            pb.set_message(label);
-        }
+        });
+        self.refresh_message();
     }
 
-    fn set_position(&self, n: u64) {
+    fn set_position(&mut self, n: u64) {
+        let now = Instant::now();
+        self.meter.update(now, n);
+        let due = self
+            .stats_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
+        if due {
+            if let Some(rate) = self.meter.rate() {
+                self.stats_at = Some(now);
+                let eta = self
+                    .meter
+                    .eta(self.total.saturating_sub(n))
+                    .map_or_else(|| "--".to_string(), fmt_eta);
+                self.stats = format!("({}/s, ETA {eta})", indicatif::HumanBytes(rate as u64));
+                self.refresh_message();
+            }
+        }
         if let Some(pb) = &self.bar {
             pb.set_position(n);
         }
@@ -425,8 +478,25 @@ impl Bar {
 
 /// Collect and hash what is to be sent, reporting anything that will be left out.
 async fn prepare_source(paths: &[PathBuf]) -> std::result::Result<Source, CliError> {
-    println!("hashing...");
-    let source = prepare(paths).await?;
+    // The bar draws only on a terminal; output read by a script still gets a line.
+    if !std::io::stderr().is_terminal() {
+        eprintln!("hashing...");
+    }
+    let bar = indicatif::ProgressBar::new(0);
+    bar.set_style(
+        indicatif::ProgressStyle::with_template(
+            "hashing {bar:30} {percent:>3}% {bytes}/{total_bytes}",
+        )
+        .expect("valid template")
+        .progress_chars("=>-"),
+    );
+    let source = prepare_with_progress(paths, |done, total| {
+        bar.set_length(total);
+        bar.set_position(done);
+    })
+    .await;
+    bar.finish_and_clear();
+    let source = source?;
     for path in source.skipped() {
         eprintln!(
             "warning: skipping {} (not a regular file or directory)",
@@ -684,21 +754,34 @@ impl Receiving {
         }
     }
 
+    /// After a failure, say what is left on disk; `lost`: the error text already gives the
+    /// resume advice.
+    fn print_partial(&self, lost: bool) {
+        let staged = self.staged.lock().unwrap().take();
+        if let Some(dir) = staged.filter(|dir| dir.join("data").is_dir()) {
+            let dir = display_safe(&dir.display().to_string());
+            if lost {
+                eprintln!("partial data kept in {dir}");
+            } else {
+                eprintln!(
+                    "partial data kept in {dir} for a day; run the transfer again with the same --out to resume"
+                );
+            }
+        }
+    }
+
     /// Print how the receive ended (`None`: it failed), once. Called as soon as the outcome is
-    /// known, before the session waits for the sender's close.
+    /// known, before the session waits for the sender's close. A failure's partial-data note is
+    /// printed by `report`, which knows the final error.
     fn announce(&self, outcome: Option<&ReceiveResult>) {
         if self.announced.swap(true, Ordering::SeqCst) {
             return;
         }
-        // After a failure, say what is left on disk and how to use it.
-        if !matches!(outcome, Some(ReceiveResult::Completed { .. })) {
-            let staged = self.staged.lock().unwrap().take();
-            if let Some(dir) = staged.filter(|dir| dir.join("data").is_dir()) {
-                eprintln!(
-                    "partial data kept in {} for a day; run the transfer again with the same --out to resume",
-                    display_safe(&dir.display().to_string())
-                );
-            }
+        if matches!(
+            outcome,
+            Some(ReceiveResult::Rejected | ReceiveResult::HashMismatch { .. })
+        ) {
+            self.print_partial(false);
         }
         let Some(outcome) = outcome else { return };
         self.bar.lock().unwrap().finish();
@@ -736,6 +819,9 @@ impl Receiving {
         result: std::result::Result<ReceiveResult, CliError>,
     ) -> std::result::Result<(), CliError> {
         self.announce(result.as_ref().ok());
+        if let Err(e) = &result {
+            self.print_partial(matches!(e, CliError::ConnectionLost(_)));
+        }
         match result? {
             ReceiveResult::Rejected => Err(CliError::Declined),
             ReceiveResult::Completed { .. } => Ok(()),
@@ -1040,6 +1126,10 @@ mod tests {
         );
         assert_eq!(CliError::from(SessionError::NotFound).code(), 6);
         assert_eq!(CliError::from(SessionError::Cancelled).code(), 3);
+        assert_eq!(
+            CliError::from(SessionError::ConnectionLost { sending: true }).code(),
+            3
+        );
         assert_eq!(
             CliError::from(SessionError::Other(anyhow::anyhow!("x"))).code(),
             1

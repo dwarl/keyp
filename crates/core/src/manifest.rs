@@ -1,12 +1,13 @@
 //! What is being offered: collecting local sources (sender) and validating peer paths (receiver).
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use keyp_wire::FileEntry;
 
 use crate::staging::PREFIX;
-use crate::{hash_and_size, CoreError, CoreResult};
+use crate::{CoreError, CoreResult};
 
 /// Upper bound on files plus empty directories in one offer.
 pub(crate) const MAX_ENTRIES: usize = 100_000;
@@ -61,12 +62,52 @@ impl Source {
     }
 }
 
+/// Files at least this large are hashed on all cores at once, one chunk of this size at a time.
+const LARGE: usize = 16 * 1024 * 1024;
+
 /// Walk and hash `paths` (files or directories). Done before any peer is involved, so a long
 /// hashing pass does not eat into key lifetimes or connection timeouts.
 pub async fn prepare(paths: &[PathBuf]) -> CoreResult<Source> {
-    let mut source = Source {
-        offer: Offer::default(),
-        paths: Vec::new(),
+    prepare_with_progress(paths, |_, _| {}).await
+}
+
+/// [`prepare`], reporting `(hashed_bytes, total_bytes)` as files finish hashing. The last call
+/// is always `(total, total)`.
+pub async fn prepare_with_progress(
+    paths: &[PathBuf],
+    on_progress: impl FnMut(u64, u64) + Send,
+) -> CoreResult<Source> {
+    hash(walk(paths).await?, on_progress).await
+}
+
+/// A walked source: everything but the hashes.
+#[derive(Debug)]
+struct Walk {
+    /// Offer name, local path and size as seen while walking, in offer order.
+    files: Vec<(String, PathBuf, u64)>,
+    dirs: Vec<String>,
+    skipped: Vec<PathBuf>,
+}
+
+async fn walk(paths: &[PathBuf]) -> CoreResult<Walk> {
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || walk_blocking(&paths))
+        .await
+        .unwrap_or_else(|e| Err(stopped(e)))
+}
+
+/// A blocking job that did not finish: re-raise its panic, or report that it was stopped.
+fn stopped(error: tokio::task::JoinError) -> CoreError {
+    if error.is_panic() {
+        std::panic::resume_unwind(error.into_panic());
+    }
+    CoreError::Source(format!("preparing the files stopped: {error}"))
+}
+
+fn walk_blocking(paths: &[PathBuf]) -> CoreResult<Walk> {
+    let mut walk = Walk {
+        files: Vec::new(),
+        dirs: Vec::new(),
         skipped: Vec::new(),
     };
     let mut roots = BTreeSet::new();
@@ -74,16 +115,14 @@ pub async fn prepare(paths: &[PathBuf]) -> CoreResult<Source> {
     let mut pending = Vec::new();
 
     for path in paths {
-        let name = root_name(path).await?;
+        let name = root_name(path)?;
         if !roots.insert(name.clone()) {
             return Err(CoreError::Source(format!(
                 "two sources are both named {name}"
             )));
         }
         // A symlink named explicitly is followed; ones found while walking are not.
-        let metadata = tokio::fs::metadata(path)
-            .await
-            .map_err(|e| unreadable(path, &e))?;
+        let metadata = std::fs::metadata(path).map_err(|e| unreadable(path, &e))?;
         pending.push((path.clone(), name, metadata));
     }
     pending.reverse();
@@ -91,73 +130,206 @@ pub async fn prepare(paths: &[PathBuf]) -> CoreResult<Source> {
     while let Some((path, name, metadata)) = pending.pop() {
         if metadata.is_dir() {
             let mut children = Vec::new();
-            let mut entries = tokio::fs::read_dir(&path)
-                .await
-                .map_err(|e| unreadable(&path, &e))?;
-            while let Some(entry) = entries
-                .next_entry()
-                .await
-                .map_err(|e| unreadable(&path, &e))?
-            {
+            for entry in std::fs::read_dir(&path).map_err(|e| unreadable(&path, &e))? {
+                let entry = entry.map_err(|e| unreadable(&path, &e))?;
                 let child = entry.path();
-                let metadata = entry.metadata().await.map_err(|e| unreadable(&child, &e))?;
+                let metadata = entry.metadata().map_err(|e| unreadable(&child, &e))?;
                 if !metadata.is_file() && !metadata.is_dir() {
-                    source.skipped.push(child);
+                    walk.skipped.push(child);
                     continue;
                 }
                 let file_name = entry.file_name();
                 let file_name = file_name.to_str().ok_or_else(|| not_utf8(&child))?;
                 if is_staging_name(file_name) {
-                    source.skipped.push(child);
+                    walk.skipped.push(child);
                     continue;
                 }
                 children.push((child, format!("{name}/{file_name}"), metadata));
             }
             if children.is_empty() {
                 path_bytes += check_path(&name)?;
-                source.offer.dirs.push(name);
+                walk.dirs.push(name);
             }
             // Reverse order on the stack so that entries come out sorted by name.
             children.sort_by(|a, b| b.1.cmp(&a.1));
             pending.extend(children);
         } else if metadata.is_file() {
             path_bytes += check_path(&name)?;
-            let mut file = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| unreadable(&path, &e))?;
-            let (size, hash) = hash_and_size(&mut file)
-                .await
-                .map_err(|e| CoreError::Source(format!("{}: {e}", path.display())))?;
-            source.offer.files.push(FileEntry { name, size, hash });
-            source.paths.push(path);
+            walk.files.push((name, path, metadata.len()));
         } else {
             return Err(CoreError::Source(format!(
                 "{} is neither a file nor a directory",
                 path.display()
             )));
         }
-        if source.offer.files.len() + source.offer.dirs.len() > MAX_ENTRIES
-            || path_bytes > MAX_PATH_BYTES
-        {
+        if walk.files.len() + walk.dirs.len() > MAX_ENTRIES || path_bytes > MAX_PATH_BYTES {
             return Err(CoreError::Source("too many files to send".to_string()));
         }
     }
     if roots.is_empty() {
         return Err(CoreError::Source("nothing to send".to_string()));
     }
-    source.skipped.sort();
-    Ok(source)
+    walk.skipped.sort();
+    Ok(walk)
+}
+
+/// Hash every walked file off the async runtime: large files one at a time on all cores, small
+/// ones side by side, one per core. Sizes are what was hashed, not what the walk saw.
+async fn hash(walk: Walk, mut on_progress: impl FnMut(u64, u64) + Send) -> CoreResult<Source> {
+    let total = walk
+        .files
+        .iter()
+        .fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size));
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut hashed: Vec<Option<(u64, [u8; 32])>> = vec![None; walk.files.len()];
+    let mut jobs = tokio::task::JoinSet::new();
+    // Jobs report hashed bytes here as they go, so a large file moves the progress too.
+    let (bytes_tx, mut bytes_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    let (mut next, mut busy, mut done) = (0, 0, 0u64);
+    on_progress(0, total);
+
+    loop {
+        // A large file takes every slot, so it never shares the cores with other work.
+        while let Some((_, path, size)) = walk.files.get(next) {
+            let large = *size >= LARGE as u64;
+            let weight = if large { cores } else { 1 };
+            if busy > 0 && busy + weight > cores {
+                break;
+            }
+            let (index, path, bytes_tx) = (next, path.clone(), bytes_tx.clone());
+            // Once `prepare` is dropped the receiver is gone and the job stops.
+            jobs.spawn_blocking(move || {
+                let report = |n| bytes_tx.send(n).is_ok();
+                (index, weight, hash_file(&path, large, report))
+            });
+            busy += weight;
+            next += 1;
+        }
+        tokio::select! {
+            Some(n) = bytes_rx.recv() => {
+                done = done.saturating_add(n);
+                if n > 0 && done < total {
+                    on_progress(done, total);
+                }
+            }
+            joined = jobs.join_next() => {
+                let Some(joined) = joined else { break };
+                let (index, weight, result) = joined.map_err(stopped)?;
+                busy -= weight;
+                hashed[index] = Some(result?);
+            }
+        }
+    }
+    on_progress(total, total);
+
+    let mut files = Vec::with_capacity(walk.files.len());
+    let mut paths = Vec::with_capacity(walk.files.len());
+    for ((name, path, _), hashed) in walk.files.into_iter().zip(hashed) {
+        let (size, hash) = hashed.expect("every walked file was hashed");
+        files.push(FileEntry { name, size, hash });
+        paths.push(path);
+    }
+    Ok(Source {
+        offer: Offer {
+            files,
+            dirs: walk.dirs,
+        },
+        paths,
+        skipped: walk.skipped,
+    })
+}
+
+/// Paths whose hashing was cancelled, with the bytes hashed by then.
+#[cfg(test)]
+pub(crate) static STOPPED: std::sync::Mutex<Vec<(PathBuf, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The BLAKE3 hash and byte length of the file at `path` (the offer's contract), passing the
+/// bytes hashed to `report`, which returns false once nobody is waiting for the result. Plain
+/// reads, not mmap: a file truncated before or while it is read just hashes short and is offered
+/// consistently; only a change after hashing is caught at transfer time (source changed / hash
+/// mismatch). Nothing here can crash the process.
+fn hash_file(
+    path: &Path,
+    large: bool,
+    report: impl Fn(u64) -> bool,
+) -> CoreResult<(u64, [u8; 32])> {
+    if !report(0) {
+        return Err(CoreError::Io(cancelled()));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| unreadable(path, &e))?;
+    let mut hasher = blake3::Hasher::new();
+    let read = if large {
+        hash_chunks(&mut file, &mut hasher, report)
+    } else {
+        hasher.update_reader(file).map(|h| {
+            report(h.count());
+        })
+    };
+    #[cfg(test)]
+    if read
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+    {
+        STOPPED
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), hasher.count()));
+    }
+    read.map_err(|e| CoreError::Source(format!("{}: {}", path.display(), CoreError::Io(e))))?;
+    Ok((hasher.count(), *hasher.finalize().as_bytes()))
+}
+
+fn cancelled() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "hashing cancelled")
+}
+
+/// Hash `file` in [`LARGE`] chunks, each on all cores, reading the next chunk meanwhile.
+fn hash_chunks(
+    file: &mut std::fs::File,
+    hasher: &mut blake3::Hasher,
+    report: impl Fn(u64) -> bool,
+) -> std::io::Result<()> {
+    let (mut current, mut next) = (vec![0u8; LARGE], vec![0u8; LARGE]);
+    let mut n = fill(file, &mut current)?;
+    while n > 0 {
+        let read = std::thread::scope(|s| {
+            let reader = s.spawn(|| fill(file, &mut next));
+            hasher.update_rayon(&current[..n]);
+            reader
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        });
+        if !report(n as u64) {
+            return Err(cancelled());
+        }
+        n = read?;
+        std::mem::swap(&mut current, &mut next);
+    }
+    Ok(())
+}
+
+/// Read into `buf` until it is full or the file ends, returning how much was read.
+fn fill(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
 /// The name a source path will have on the other side (`.` and `..` are resolved first).
-async fn root_name(path: &Path) -> CoreResult<String> {
+fn root_name(path: &Path) -> CoreResult<String> {
     let resolved;
     let name = match path.file_name() {
         Some(name) => name,
         None => {
-            resolved = tokio::fs::canonicalize(path)
-                .await
-                .map_err(|e| unreadable(path, &e))?;
+            resolved = std::fs::canonicalize(path).map_err(|e| unreadable(path, &e))?;
             resolved
                 .file_name()
                 .ok_or_else(|| CoreError::Source(format!("{} has no file name", path.display())))?
@@ -285,6 +457,180 @@ mod tests {
     #[test]
     fn device_names_are_allowed_off_windows() {
         assert!(super::validate_path("dir/NUL.txt"));
+    }
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use std::path::Path;
+
+    use super::{hash, prepare_with_progress, walk, LARGE, STOPPED};
+
+    fn write(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Bytes that differ from offset to offset, so a misplaced chunk changes the hash.
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[1] ^ seed)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn parallel_prepare_matches_sequential() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let top = tmp.path().join("top.txt");
+        let mut expected: Vec<(String, Vec<u8>)> = vec![
+            ("src/a/b/deep.txt".into(), b"deep".to_vec()),
+            ("src/a/zero.bin".into(), Vec::new()),
+            ("src/big.bin".into(), pattern(20 * 1024 * 1024 + 7, 1)),
+        ];
+        for i in 0..200u32 {
+            let len = (i as usize * 7919) % 300_000;
+            expected.push((format!("src/small/f{i:03}"), pattern(len, i as u8)));
+        }
+        expected.push(("top.txt".into(), b"top".to_vec()));
+        for (name, bytes) in &expected {
+            write(&tmp.path().join(name), bytes);
+        }
+        std::fs::create_dir_all(src.join("a/empty_dir")).unwrap();
+
+        let source = prepare_with_progress(&[src, top], |_, _| {}).await.unwrap();
+
+        let offer = source.offer();
+        let got: Vec<_> = offer
+            .files
+            .iter()
+            .map(|f| (f.name.clone(), f.size, f.hash))
+            .collect();
+        let want: Vec<_> = expected
+            .iter()
+            .map(|(name, bytes)| {
+                (
+                    name.clone(),
+                    bytes.len() as u64,
+                    *blake3::hash(bytes).as_bytes(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(offer.dirs, ["src/a/empty_dir"]);
+        let paths: Vec<_> = expected.iter().map(|(n, _)| tmp.path().join(n)).collect();
+        assert_eq!(source.paths, paths);
+        assert!(source.skipped().is_empty());
+    }
+
+    #[tokio::test]
+    async fn progress_reaches_total_with_empty_files() {
+        for contents in [&[&b""[..], b"", b"hello", b""][..], &[b"", b""]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("d");
+            for (i, bytes) in contents.iter().enumerate() {
+                write(&dir.join(format!("{i}")), bytes);
+            }
+            let mut calls = Vec::new();
+            let source = prepare_with_progress(&[dir], |done, total| calls.push((done, total)))
+                .await
+                .unwrap();
+            let total = source.offer().total_size();
+            assert!(!calls.is_empty());
+            assert!(calls.iter().all(|&(_, t)| t == total), "{calls:?}");
+            assert!(calls.windows(2).all(|w| w[0].0 <= w[1].0), "{calls:?}");
+            assert_eq!(calls.last(), Some(&(total, total)));
+        }
+    }
+
+    #[tokio::test]
+    async fn large_file_reports_progress_while_hashing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("big.bin");
+        write(&file, &pattern(50 * 1024 * 1024, 3));
+        let mut calls = Vec::new();
+        prepare_with_progress(&[file], |done, total| calls.push((done, total)))
+            .await
+            .unwrap();
+        let partial = calls
+            .iter()
+            .filter(|&&(done, total)| 0 < done && done < total)
+            .count();
+        assert!(partial > 1, "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn exact_multiple_of_the_chunk_size_hashes_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("even.bin");
+        let bytes = pattern(2 * LARGE, 5);
+        write(&file, &bytes);
+        let mut calls = Vec::new();
+        let source = prepare_with_progress(&[file], |done, total| calls.push((done, total)))
+            .await
+            .unwrap();
+        let entry = &source.offer().files[0];
+        assert_eq!(entry.size, bytes.len() as u64);
+        assert_eq!(entry.hash, *blake3::hash(&bytes).as_bytes());
+        let total = bytes.len() as u64;
+        assert_eq!(calls, [(0, total), (LARGE as u64, total), (total, total)]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_hashing_a_large_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("huge.bin");
+        let size = 16 * LARGE;
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(size as u64)
+            .unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started_tx = Some(started_tx);
+        let hashing = prepare_with_progress(std::slice::from_ref(&file), move |done, _| {
+            if done > 0 {
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = started_rx => {}
+            _ = hashing => panic!("hashing finished before it could be cancelled"),
+        }
+        // The future is dropped; the blocking job must notice and stop well short of the end.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let hashed = loop {
+            let stopped = STOPPED
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(p, _)| *p == file)
+                .map(|e| e.1);
+            if let Some(hashed) = stopped {
+                break hashed;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hashing job never stopped"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(hashed < size as u64 / 2, "hashed {hashed} of {size} bytes");
+    }
+
+    #[tokio::test]
+    async fn vanished_file_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("d");
+        write(&dir.join("a"), b"a");
+        write(&dir.join("b"), b"b");
+        let walked = walk(std::slice::from_ref(&dir)).await.unwrap();
+        std::fs::remove_file(dir.join("b")).unwrap();
+        let err = hash(walked, |_, _| {}).await.unwrap_err().to_string();
+        assert!(err.contains("cannot read"), "{err}");
+        assert!(err.contains(&dir.join("b").display().to_string()), "{err}");
     }
 }
 

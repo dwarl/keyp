@@ -131,6 +131,7 @@ function freshSend(items = []) {
     codeAt: 0,
     total: 0,
     files: 0,
+    hashing: null, // { done, total } while preparing
     xfer: null,
     error: null,
     delivered: false,
@@ -174,7 +175,7 @@ function freshContacts() {
 }
 
 function freshTransfer(total, done = 0) {
-  return { total, done, direct: null, samples: [[performance.now(), done]] };
+  return { total, done, direct: null, meter: newMeter(performance.now(), done) };
 }
 
 function serverReady() {
@@ -213,6 +214,7 @@ async function startSend() {
   const s = state.send;
   s.phase = 'preparing';
   s.error = null;
+  s.hashing = null;
   render();
   const events = new Channel();
   events.onmessage = onSendEvent;
@@ -233,6 +235,9 @@ async function startSend() {
 function onSendEvent(ev) {
   const s = state.send;
   switch (ev.type) {
+    case 'hashing':
+      s.hashing = { done: ev.done, total: ev.total };
+      return updateHashing(s.hashing);
     case 'prepared':
       s.total = ev.bytes;
       s.files = ev.files;
@@ -299,7 +304,8 @@ async function startReceive() {
   render();
 }
 
-function partialText(e) {
+function partialText(e, shown) {
+  if (shown && e?.kind === 'connectionLost') return e.partial ? `Partial data kept in ${e.partial}` : null;
   return e?.partial
     ? `Partial data kept in ${e.partial} for a day. Receive again into the same folder to resume.`
     : null;
@@ -379,30 +385,70 @@ async function chooseOutDir() {
 
 // ---- progress ----------------------------------------------------------------------------------
 
-function track(x, done) {
-  const now = performance.now();
-  x.done = done;
-  x.samples.push([now, done]);
-  while (x.samples.length > 2 && now - x.samples[0][0] > 3000) x.samples.shift();
+const RATE_TAU_MS = 10000;
+const RATE_WARMUP_MS = 3000;
+const STATS_REFRESH_MS = 1000;
+
+function newMeter(now, done) {
+  return { based: false, start: now, t: now, done, rate: null, shownAt: -Infinity, shown: null };
 }
 
-function speedOf(x) {
-  const [t0, d0] = x.samples[0];
-  const [t1, d1] = x.samples[x.samples.length - 1];
-  return t1 > t0 ? ((d1 - d0) * 1000) / (t1 - t0) : 0;
+/// Exponential moving average of the transfer rate (bytes/s); hidden during warm-up.
+function track(x, done) {
+  const now = performance.now();
+  const m = x.meter;
+  x.done = done;
+  if (!m.based) {
+    // First event only sets the baseline (a resumed transfer starts at its offset, not 0).
+    Object.assign(m, { based: true, start: now, t: now, done });
+    return;
+  }
+  const dt = now - m.t;
+  if (dt > 0 && done >= m.done) {
+    const inst = ((done - m.done) * 1000) / dt;
+    const alpha = 1 - Math.exp(-dt / RATE_TAU_MS);
+    m.rate = m.rate === null ? inst : m.rate + alpha * (inst - m.rate);
+    m.t = now;
+    m.done = done;
+  }
+}
+
+/// Smoothed speed and ETA, recomputed at most once per second.
+function statsOf(x) {
+  const m = x.meter;
+  const now = performance.now();
+  if (now - m.shownAt >= STATS_REFRESH_MS) {
+    m.shownAt = now;
+    const ready = m.rate !== null && m.t - m.start >= RATE_WARMUP_MS;
+    m.shown = ready
+      ? { speed: m.rate, eta: m.rate > 0 ? (x.total - x.done) / m.rate : null }
+      : null;
+  }
+  return m.shown;
+}
+
+function hashingText(x) {
+  if (!x || !x.total) return 'Hashing files…';
+  const pct = Math.floor(Math.min(100, (x.done / x.total) * 100));
+  return `Hashing files… ${pct}% · ${fmtBytes(x.done)} of ${fmtBytes(x.total)}`;
+}
+
+function updateHashing(x) {
+  const el = document.getElementById('hash-status');
+  if (el) el.replaceChildren(hashingText(x));
 }
 
 /// Update a running transfer view in place, so the bar can animate between frames.
 function updateTransfer(x) {
   if (!x || !document.getElementById('xfer-bar')) return;
   const pct = x.total ? Math.min(100, (x.done / x.total) * 100) : 100;
-  const speed = speedOf(x);
+  const stats = statsOf(x);
   document.getElementById('xfer-pct').textContent = `${Math.floor(pct)}%`;
   document.getElementById('xfer-bar').style.width = `${pct}%`;
   document.getElementById('xfer-done').textContent = `${fmtBytes(x.done)} of ${fmtBytes(x.total)}`;
-  document.getElementById('xfer-speed').textContent = speed > 0 ? `${fmtBytes(speed)}/s` : '—';
+  document.getElementById('xfer-speed').textContent = stats && stats.speed > 0 ? `${fmtBytes(stats.speed)}/s` : '—';
   document.getElementById('xfer-eta').textContent =
-    speed > 0 ? fmtDuration((x.total - x.done) / speed) : '—';
+    stats && stats.eta !== null ? fmtDuration(stats.eta) : '—';
   const path = document.getElementById('xfer-path');
   path.replaceChildren(...pathPill(x.direct).childNodes);
   path.className = pathPill(x.direct).className;
@@ -543,6 +589,8 @@ function errorText(e) {
   switch (e.kind) {
     case 'network':
       return `Couldn't reach the server or the other side. ${e.message}`;
+    case 'connectionLost':
+      return e.message;
     case 'declined':
       return 'The receiver declined the files.';
     default:
@@ -600,7 +648,11 @@ function viewSend() {
     case 'preparing':
       return {
         body: [
-          hero('Preparing', fmtBytes(totalBytes), pill('amber', 'Hashing files…', 'spinner', true)),
+          hero(
+            'Preparing',
+            fmtBytes(totalBytes),
+            h('span', { class: 'pill amber' }, icon('spinner', 'spin'), h('span', { id: 'hash-status' }, hashingText(s.hashing))),
+          ),
           grid(sendTiles(false), { dim: true }),
         ],
         actions: [cancel],
@@ -891,7 +943,7 @@ function viewReceive() {
         body: [
           hero('Not received', r.input.trim(), pill('red', 'Failed', 'close'), 'dim'),
           h('div', { class: 'note error' }, errorText(r.error)),
-          partialText(r.error) && h('div', { class: 'note' }, partialText(r.error)),
+          partialText(r.error, true) && h('div', { class: 'note' }, partialText(r.error, true)),
           grid([], { dim: true }),
         ],
         actions: [

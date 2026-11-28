@@ -15,7 +15,7 @@ use keyp_cli::contact;
 use keyp_cli::display_safe;
 use keyp_cli::session::{self, SessionError, TransferEvent};
 use keyp_cli::trust::{self, Gate, TrustStore};
-use keyp_core::{prepare, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome};
+use keyp_core::{prepare_with_progress, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
@@ -36,6 +36,11 @@ const LISTED: usize = 60;
     rename_all_fields = "camelCase"
 )]
 enum UiEvent {
+    /// Sending: `done` of `total` bytes are hashed.
+    Hashing {
+        done: u64,
+        total: u64,
+    },
     /// Sending: everything is hashed and ready.
     Prepared {
         files: usize,
@@ -129,6 +134,9 @@ impl From<SessionError> for Failure {
             ),
             SessionError::Cancelled => {
                 Failure::new("peerCancelled", "The other side cancelled the transfer.")
+            }
+            e @ SessionError::ConnectionLost { .. } => {
+                Failure::new("connectionLost", e.to_string())
             }
             SessionError::Other(e) => Failure::new("other", format!("{e:#}")),
         }
@@ -267,7 +275,14 @@ async fn send_by_code(
 ) -> Result<Sent> {
     transfer
         .run(async {
-            let source = prepare(&paths).await?;
+            let mut last: Option<Instant> = None;
+            let source = prepare_with_progress(&paths, |done, total| {
+                if done == total || last.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+                    last = Some(Instant::now());
+                    let _ = events.send(UiEvent::Hashing { done, total });
+                }
+            })
+            .await?;
             let offer = source.offer();
             let (files, bytes) = (offer.files.len(), offer.total_size());
             let _ = events.send(UiEvent::Prepared {
@@ -915,6 +930,15 @@ mod tests {
     }
 
     #[test]
+    fn connection_lost_has_its_own_kind_and_message() {
+        let f = Failure::from(SessionError::ConnectionLost { sending: false });
+        assert_eq!(f.kind, "connectionLost");
+        assert!(f
+            .message
+            .starts_with("the connection to the other side was lost"));
+    }
+
+    #[test]
     fn save_settings_keeps_share_identity() {
         let _env = ENV.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -1168,7 +1192,15 @@ mod tests {
         assert_eq!(listed, [("album", true), ("note.md", false)]);
         assert_eq!(received.more, 0);
         let sent_types = types(&sent_events);
+        let hashed = sent_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|e| e["type"] == "hashing")
+            .map(|e| (e["done"].as_u64().unwrap(), e["total"].as_u64().unwrap()));
+        assert_eq!(hashed, Some((300_011, 300_011)));
         for t in [
+            "hashing",
             "prepared",
             "code",
             "waiting",
