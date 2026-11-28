@@ -44,3 +44,10 @@ Cargo.lock.orig
 # Local identity / keys / state produced at runtime
 *.key
 *.pem
+
+# Code-signing material (Apple certificates, keys, profiles) — never committed
+*.cer
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile

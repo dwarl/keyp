@@ -6,6 +6,18 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **Contacts.** After a transfer the receiver can prove its identity to the sender (a signature
+  bound to that connection), and the sender can then save the receiver as a named contact. The
+  `share_identity` setting (`ask`, `never` or `contacts`; default `ask`) and the `recv` flags
+  `--share-identity` / `--no-share-identity` control it. Nothing is revealed without the
+  receiver's consent, and a 0.3.x peer on either side still transfers normally (a new sender
+  just waits up to 3 s for an old receiver).
+- `keyp identity show | export <file> | import <file> [--force]` to print the fingerprint and to
+  back up or move the identity key. Replacing a different identity needs `--force` and keeps a
+  backup.
+- The desktop app has a Contacts tab and asks after a transfer whether to share your identity.
+
 ## [0.3.0] - 2026-11-26
 
 ### Added

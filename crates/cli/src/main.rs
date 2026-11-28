@@ -4,7 +4,7 @@
 //! progress bar, asks before accepting an offer, and maps outcomes to exit codes. End-to-end
 //! behaviour is covered by the integration tests; building blocks are unit-tested in their crates.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use keyp_cli::contact::{self, ShareOverride};
 use keyp_cli::display_safe;
 use keyp_cli::identity_store::load_or_generate;
 use keyp_cli::session::{self, SessionError, TransferEvent};
@@ -62,6 +63,12 @@ enum Command {
         /// Refuse senders not already in your trust store (overrides config trust_mode).
         #[arg(long)]
         strict: bool,
+        /// After the transfer, show your identity to the sender without asking.
+        #[arg(long, conflicts_with_all = ["no_share_identity", "connect"])]
+        share_identity: bool,
+        /// After the transfer, do not show your identity to the sender.
+        #[arg(long)]
+        no_share_identity: bool,
     },
     /// Check env + connectivity to the relay and discovery servers.
     Doctor,
@@ -69,6 +76,11 @@ enum Command {
     Trust {
         #[command(subcommand)]
         action: TrustAction,
+    },
+    /// Show, back up or restore this machine's identity key.
+    Identity {
+        #[command(subcommand)]
+        action: IdentityAction,
     },
     /// Show effective configuration and its sources.
     Config {
@@ -85,6 +97,21 @@ enum TrustAction {
     Add { name: String, fingerprint: String },
     /// Remove a contact by name or fingerprint.
     Remove { key: String },
+}
+
+#[derive(clap::Subcommand)]
+enum IdentityAction {
+    /// Print this machine's fingerprint (generating an identity if missing).
+    Show,
+    /// Write a copy of the identity key to a new file.
+    Export { file: PathBuf },
+    /// Replace the identity with an exported key file.
+    Import {
+        file: PathBuf,
+        /// Replace a different existing identity (it is backed up first).
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -177,15 +204,21 @@ async fn main() {
             out,
             yes,
             strict,
+            share_identity,
+            no_share_identity,
         } => match (connect, ticket) {
             (Some(addr), _) => recv_direct(addr, &out, yes).await,
-            (None, Some(input)) => recv(&input, &out, yes, strict).await,
+            (None, Some(input)) => {
+                let share = share_override(share_identity, no_share_identity);
+                recv(&input, &out, yes, strict, share).await
+            }
             (None, None) => Err(CliError::Usage(
                 "provide a kp_ key, or use --connect <addr> for direct mode".to_string(),
             )),
         },
         Command::Doctor => run_doctor().await,
         Command::Trust { action } => run_trust(action),
+        Command::Identity { action } => run_identity(action).map_err(CliError::from),
         Command::Config { action } => run_config(action),
     };
     if let Err(e) = result {
@@ -198,6 +231,28 @@ fn keygen() -> Result<()> {
     let identity = load_or_generate()?;
     println!("identity ready");
     println!("fingerprint: {}", identity.fingerprint());
+    Ok(())
+}
+
+fn run_identity(action: IdentityAction) -> Result<()> {
+    use keyp_cli::identity_store::{export_to, import_from};
+    match action {
+        IdentityAction::Show => println!("{}", load_or_generate()?.fingerprint()),
+        IdentityAction::Export { file } => {
+            export_to(&file)?;
+            println!("exported to {}", file.display());
+            eprintln!("warning: this file is your secret key — keep it private");
+        }
+        IdentityAction::Import { file, force } => {
+            let hex = |fp: [u8; 32]| data_encoding::HEXLOWER.encode(&fp);
+            let r = import_from(&file, force)?;
+            let old = r.old.map_or_else(|| "none".to_string(), hex);
+            println!("identity: {old} → {}", hex(r.new));
+            if let Some(backup) = r.backup {
+                println!("previous identity backed up to {}", backup.display());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -275,6 +330,7 @@ fn run_config(action: ConfigAction) -> std::result::Result<(), CliError> {
         config.discovery_url.as_deref(),
     );
     println!("trust_mode:    {:?}", config.trust_mode);
+    println!("share_identity: {:?}", config.share_identity);
     Ok(())
 }
 
@@ -353,7 +409,7 @@ impl Bar {
     }
 
     fn finish(&self) {
-        if let Some(pb) = &self.bar {
+        if let Some(pb) = self.bar.as_ref().filter(|pb| !pb.is_finished()) {
             pb.finish_with_message("done");
         }
     }
@@ -435,6 +491,8 @@ struct Sending {
     total: u64,
     waiting: &'static str,
     bar: Bar,
+    /// A recipient that proved its identity but is not a named contact yet.
+    unsaved: Option<[u8; 32]>,
 }
 
 impl Sending {
@@ -443,6 +501,7 @@ impl Sending {
             total,
             waiting,
             bar: Bar::default(),
+            unsaved: None,
         }
     }
 
@@ -464,7 +523,24 @@ impl Sending {
             TransferEvent::Connected => self.bar.start(self.total),
             TransferEvent::Path { direct } => self.bar.set_path(direct),
             TransferEvent::Progress(n) => self.bar.set_position(n),
-            TransferEvent::PeerFingerprint(_) => {}
+            TransferEvent::PeerFingerprint(_)
+            | TransferEvent::IdentityNotDelivered
+            | TransferEvent::IdentityShared => {}
+            TransferEvent::Delivered => {
+                self.bar.finish();
+                println!("delivered; waiting up to 60 s for the recipient…");
+            }
+            TransferEvent::Recipient(None) => println!("recipient did not share their identity"),
+            TransferEvent::Recipient(Some(fp)) => match contact_name(&fp) {
+                Some(name) => println!("received by {}", display_safe(&name)),
+                None => {
+                    println!(
+                        "recipient shared their identity (fingerprint {}…)",
+                        &keyp_cli::trust::hex(&fp)[..16]
+                    );
+                    self.unsaved = Some(fp);
+                }
+            },
         }
     }
 
@@ -472,6 +548,10 @@ impl Sending {
         match outcome {
             SendOutcome::Completed => {
                 self.bar.finish();
+                // Prompted only now, so the session's close was not held up by the prompt.
+                if let Some(fp) = self.unsaved {
+                    offer_to_save(fp);
+                }
                 Ok(())
             }
             SendOutcome::Declined => {
@@ -491,6 +571,7 @@ async fn recv(
     out: &Path,
     yes: bool,
     strict: bool,
+    over: Option<ShareOverride>,
 ) -> std::result::Result<(), CliError> {
     let config = load_config()?;
     let info = if input.starts_with("kp_") {
@@ -501,13 +582,34 @@ async fn recv(
         info
     };
     let (sender_label, record_fp) = trust_gate(info.id_fingerprint, strict, &config)?;
+    let dir = keyp_cli::paths::config_dir().map_err(CliError::Other)?;
+    let store = keyp_cli::trust::TrustStore::load(&dir).map_err(CliError::Other)?;
+    let sender_named = store.is_named_contact(&info.id_fingerprint);
+    let setting = config.share_identity;
+    let share = move |fp: &[u8; 32]| {
+        contact::should_share(setting, over, &store, fp, || {
+            ask_share(std::io::stdin().is_terminal(), || {
+                read_line_within(contact::PROMPT_WAIT).unwrap_or_default()
+            })
+        })
+    };
 
-    let view = Receiving::default();
+    let view = Receiving {
+        sender_name: contact_name(&info.id_fingerprint),
+        ..Receiving::default()
+    };
     let decide = view.decider(out, yes, sender_label, record_fp);
     let (events, rx) = unbounded_channel();
-    let session = session::receive(&info, out, decide, view.on_outcome(), events);
+    let session = session::receive(&info, out, decide, share, view.on_outcome(), events);
     let result = drive(session, rx, |e| view.show(e)).await;
-    view.report(result)
+    view.report(result)?;
+    if !sender_named {
+        println!(
+            "to save this sender: keyp trust add <name> {}",
+            keyp_cli::trust::hex(&info.id_fingerprint)
+        );
+    }
+    Ok(())
 }
 
 /// Dev/LAN mode: receive straight from a sender at `addr`.
@@ -527,6 +629,8 @@ struct Receiving {
     /// Where an accepted offer is staged, for the resume hint after a failure.
     staged: Mutex<Option<PathBuf>>,
     announced: AtomicBool,
+    /// The sender's contact name, when it is a saved contact.
+    sender_name: Option<String>,
 }
 
 impl Receiving {
@@ -563,11 +667,20 @@ impl Receiving {
             }
             TransferEvent::Path { direct } => self.bar.lock().unwrap().set_path(direct),
             TransferEvent::Progress(n) => self.bar.lock().unwrap().set_position(n),
+            TransferEvent::IdentityNotDelivered => {
+                println!("the sender is no longer waiting; your identity was not shared")
+            }
+            TransferEvent::IdentityShared => match &self.sender_name {
+                Some(name) => println!("shared your identity with {}", display_safe(name)),
+                None => println!("your identity was shared with the sender"),
+            },
             TransferEvent::Listening { .. }
             | TransferEvent::Key(_)
             | TransferEvent::Code(_)
             | TransferEvent::WaitingForReceiver
-            | TransferEvent::PeerAuthenticated => {}
+            | TransferEvent::PeerAuthenticated
+            | TransferEvent::Delivered
+            | TransferEvent::Recipient(_) => {}
         }
     }
 
@@ -687,6 +800,18 @@ fn accept_offer(offer: &Offer, present: u64, yes: bool, sender_label: &str) -> b
     }
     print!("accept? [y/N] ");
     let _ = std::io::stdout().flush();
+    match parse_answer(read_line_within(PROMPT_WAIT)) {
+        Answer::Yes => true,
+        Answer::No => false,
+        Answer::TimedOut => {
+            println!("\nno answer in 10 minutes");
+            false
+        }
+    }
+}
+
+/// Read one line from stdin, giving up after `wait`.
+fn read_line_within(wait: std::time::Duration) -> std::result::Result<String, RecvTimeoutError> {
     let (tx, rx) = std::sync::mpsc::channel();
     // A plain thread: a blocked stdin read cannot be cancelled, only abandoned.
     std::thread::spawn(move || {
@@ -697,13 +822,73 @@ fn accept_offer(offer: &Offer, present: u64, yes: bool, sender_label: &str) -> b
         let _ = tx.send(line);
     });
     // `block_in_place` keeps the connection driven by other workers while we wait.
-    match tokio::task::block_in_place(|| parse_answer(rx.recv_timeout(PROMPT_WAIT))) {
-        Answer::Yes => true,
-        Answer::No => false,
-        Answer::TimedOut => {
-            println!("\nno answer in 10 minutes");
-            false
+    tokio::task::block_in_place(|| rx.recv_timeout(wait))
+}
+
+/// The `recv` share flags as an override of the `share_identity` setting.
+fn share_override(share: bool, no_share: bool) -> Option<ShareOverride> {
+    match (share, no_share) {
+        (true, _) => Some(ShareOverride::Share),
+        (_, true) => Some(ShareOverride::Decline),
+        _ => None,
+    }
+}
+
+/// Ask whether to show our identity to the sender. Without a terminal the answer is no.
+fn ask_share(is_tty: bool, read_line: impl FnOnce() -> String) -> bool {
+    if !is_tty {
+        return false;
+    }
+    print!("Show your identity to the sender so they can save you? [y/N] ");
+    let _ = std::io::stdout().flush();
+    matches!(
+        read_line().trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    )
+}
+
+/// Ask for a name to save the recipient under; `None` without a terminal or for an empty answer.
+fn ask_name(is_tty: bool, read_line: impl FnOnce() -> String) -> Option<String> {
+    if !is_tty {
+        return None;
+    }
+    print!("Save as contact — name (empty to skip): ");
+    let _ = std::io::stdout().flush();
+    let name = read_line().trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The recipient's contact name, if it is a named contact.
+fn contact_name(fp: &[u8; 32]) -> Option<String> {
+    let dir = keyp_cli::paths::config_dir().ok()?;
+    let store = keyp_cli::trust::TrustStore::load(&dir).ok()?;
+    store.get(fp)?.name.clone()
+}
+
+/// Offer to save a recipient that shared its identity; nothing is written without a name.
+fn offer_to_save(fp: [u8; 32]) {
+    let is_tty = std::io::stdin().is_terminal();
+    let Some(name) = ask_name(is_tty, || read_line_within(PROMPT_WAIT).unwrap_or_default()) else {
+        if !is_tty {
+            println!(
+                "to save this recipient: keyp trust add <name> {}",
+                keyp_cli::trust::hex(&fp)
+            );
         }
+        return;
+    };
+    let saved = (|| {
+        let dir = keyp_cli::paths::config_dir()?;
+        let mut store = keyp_cli::trust::TrustStore::load(&dir)?;
+        store.add(&name, fp, now_unix()?)?;
+        store.save(&dir)
+    })();
+    match saved {
+        Ok(()) => println!("saved {} as a contact", display_safe(&name)),
+        Err(e) => eprintln!(
+            "warning: could not save the contact: {}",
+            display_safe(&format!("{e:#}"))
+        ),
     }
 }
 
@@ -906,6 +1091,70 @@ mod tests {
         failed.on_outcome()(&Err(CoreError::Protocol("x".into())));
         let e = failed.report(Err(CliError::Network(anyhow::anyhow!("x"))));
         assert_eq!(e.unwrap_err().code(), 3);
+    }
+
+    #[test]
+    fn ask_without_tty_declines() {
+        assert!(!ask_share(false, || panic!("must not read stdin")));
+    }
+
+    #[test]
+    fn ask_accepts_yes() {
+        for yes in ["y", "Y\n", " yes \n", "YES"] {
+            assert!(ask_share(true, || yes.to_string()), "{yes:?}");
+        }
+    }
+
+    #[test]
+    fn ask_defaults_to_no() {
+        for no in ["", "\n", "n", "yep"] {
+            assert!(!ask_share(true, || no.to_string()), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn save_prompt_needs_a_tty_and_a_name() {
+        assert_eq!(ask_name(false, || panic!("must not read stdin")), None);
+        assert_eq!(ask_name(true, || " \n".to_string()), None);
+        assert_eq!(ask_name(true, || " bob \n".to_string()), Some("bob".into()));
+    }
+
+    #[test]
+    fn share_identity_conflicts_with_connect() {
+        let args = [
+            "keyp",
+            "recv",
+            "--connect",
+            "127.0.0.1:1",
+            "--share-identity",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn share_flags_conflict() {
+        let both = [
+            "keyp",
+            "recv",
+            "kp_x",
+            "--share-identity",
+            "--no-share-identity",
+        ];
+        assert!(Cli::try_parse_from(both).is_err());
+        let parse = |flag| match Cli::try_parse_from(["keyp", "recv", "kp_x", flag]) {
+            Ok(Cli {
+                command:
+                    Command::Recv {
+                        share_identity,
+                        no_share_identity,
+                        ..
+                    },
+            }) => share_override(share_identity, no_share_identity),
+            _ => panic!("recv must parse"),
+        };
+        assert_eq!(parse("--share-identity"), Some(ShareOverride::Share));
+        assert_eq!(parse("--no-share-identity"), Some(ShareOverride::Decline));
+        assert_eq!(parse("--yes"), None);
     }
 
     #[test]

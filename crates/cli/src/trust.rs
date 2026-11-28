@@ -104,6 +104,11 @@ impl TrustStore {
         self.contacts.iter().find(|c| &c.fingerprint == fp)
     }
 
+    /// True only for contacts with a name; unnamed TOFU rows do not count.
+    pub fn is_named_contact(&self, fp: &[u8; 32]) -> bool {
+        self.get(fp).is_some_and(|c| c.name.is_some())
+    }
+
     pub fn list(&self) -> &[Contact] {
         &self.contacts
     }
@@ -218,6 +223,16 @@ mod tests {
         let loaded = TrustStore::load(d.path()).unwrap();
         assert_eq!(loaded.get(&fp(1)).unwrap().name.as_deref(), Some("alice"));
         assert!(loaded.get(&fp(2)).unwrap().name.is_none());
+    }
+
+    #[test]
+    fn is_named_contact_only_for_named_rows() {
+        let mut s = TrustStore::default();
+        s.add("alice", fp(1), 100).unwrap();
+        s.record_tofu(fp(2), 200);
+        assert!(s.is_named_contact(&fp(1)));
+        assert!(!s.is_named_contact(&fp(2)));
+        assert!(!s.is_named_contact(&fp(3)));
     }
 
     #[test]

@@ -74,7 +74,7 @@ async fn next_code(events: &mut UnboundedReceiver<TransferEvent>) -> String {
 /// Run `receive` until the first bytes arrive, then drop it, as a frontend's cancel does.
 async fn receive_then_abandon(info: &keyp_wire::mailbox::ConnectInfo, out: &std::path::Path) {
     let (tx, mut rx) = unbounded_channel();
-    let receive = session::receive(info, out, |_, _| true, |_| {}, tx);
+    let receive = session::receive(info, out, |_, _| true, |_| false, |_| {}, tx);
     tokio::pin!(receive);
     loop {
         tokio::select! {
@@ -132,7 +132,7 @@ async fn the_receiver_sees_a_sender_cancel_as_a_cancel() {
     let info = session::locate_by_code(&code, &config).await.unwrap();
     let (rtx, mut rx) = unbounded_channel();
     let out = out_dir(&dir);
-    let receive = session::receive(&info, &out, |_, _| true, |_| {}, rtx);
+    let receive = session::receive(&info, &out, |_, _| true, |_| false, |_| {}, rtx);
     tokio::pin!(receive);
     let mut sender = Some(sender);
     let result = tokio::time::timeout(Duration::from_secs(20), async {
@@ -288,4 +288,141 @@ async fn the_receiver_learns_the_outcome_before_the_sender_closes() {
         .unwrap();
     assert!(matches!(result, Ok(ReceiveResult::Completed { .. })));
     sender.await.unwrap();
+}
+
+/// Small source for the identity-exchange tests.
+async fn small_source(dir: &tempfile::TempDir) -> Source {
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, b"hello").unwrap();
+    prepare(&[path]).await.unwrap()
+}
+
+/// Send by key or code, receive with `share`, and return the sender's result and events.
+async fn exchange(
+    by_code: bool,
+    accept: bool,
+    share: impl FnOnce(&[u8; 32]) -> bool,
+) -> (
+    Result<keyp_core::SendOutcome, SessionError>,
+    Vec<TransferEvent>,
+) {
+    let config = servers().await;
+    let dir = tempfile::tempdir().unwrap();
+    let source = small_source(&dir).await;
+    let (tx, mut events) = unbounded_channel();
+    let sender_config = Config {
+        relay_url: config.relay_url.clone(),
+        discovery_url: config.discovery_url.clone(),
+        ..Config::default()
+    };
+    let sender = tokio::spawn(async move {
+        if by_code {
+            session::send_by_code(&source, &sender_config, tx).await
+        } else {
+            session::send_by_key(&source, &sender_config, tx).await
+        }
+    });
+    let code = next_code(&mut events).await;
+    let info = if by_code {
+        session::locate_by_code(&code, &config).await.unwrap()
+    } else {
+        session::locate_by_key(&code, &config).await.unwrap()
+    };
+    let (rtx, _rrx) = unbounded_channel();
+    let out = out_dir(&dir);
+    let received = tokio::time::timeout(
+        Duration::from_secs(20),
+        session::receive(&info, &out, |_, _| accept, share, |_| {}, rtx),
+    )
+    .await
+    .expect("the receive must finish");
+    assert!(received.is_ok(), "got {received:?}");
+    let result = tokio::time::timeout(Duration::from_secs(20), sender)
+        .await
+        .expect("the sender must finish")
+        .unwrap();
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push(event);
+    }
+    (result, seen)
+}
+
+fn own_fingerprint() -> [u8; 32] {
+    keyp_cli::identity_store::load_or_generate()
+        .unwrap()
+        .id_fingerprint()
+}
+
+fn recipient(events: &[TransferEvent]) -> Option<Option<[u8; 32]>> {
+    events.iter().find_map(|e| match e {
+        TransferEvent::Recipient(r) => Some(*r),
+        _ => None,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_receiver_shares() {
+    let (result, events) = exchange(false, true, |_| true).await;
+    assert!(matches!(result, Ok(keyp_core::SendOutcome::Completed)));
+    assert!(events.contains(&TransferEvent::Delivered));
+    assert_eq!(recipient(&events), Some(Some(own_fingerprint())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_receiver_declines() {
+    let (result, events) = exchange(false, true, |_| false).await;
+    assert!(matches!(result, Ok(keyp_core::SendOutcome::Completed)));
+    assert_eq!(recipient(&events), Some(None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_code_receiver_shares() {
+    let (result, events) = exchange(true, true, |_| true).await;
+    assert!(matches!(result, Ok(keyp_core::SendOutcome::Completed)));
+    assert_eq!(recipient(&events), Some(Some(own_fingerprint())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declined_offer_has_no_exchange() {
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let (result, events) = exchange(false, false, |_| {
+        asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    })
+    .await;
+    assert!(matches!(result, Ok(keyp_core::SendOutcome::Declined)));
+    assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!events.contains(&TransferEvent::Delivered));
+    assert_eq!(recipient(&events), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_receiver_never_shares() {
+    use_test_identity();
+    let dir = tempfile::tempdir().unwrap();
+    let source = small_source(&dir).await;
+    let (tx, mut events) = unbounded_channel();
+    let sender = tokio::spawn(async move {
+        session::send_direct(&source, "127.0.0.1:0".parse().unwrap(), tx).await
+    });
+    let addr = loop {
+        if let Some(TransferEvent::Listening { addr, .. }) = events.recv().await {
+            break addr;
+        }
+    };
+    let (rtx, _rrx) = unbounded_channel();
+    let out = out_dir(&dir);
+    let start = std::time::Instant::now();
+    let received = session::receive_direct(addr, &out, |_, _| true, |_| {}, rtx).await;
+    assert!(received.is_ok(), "got {received:?}");
+    let result = sender.await.unwrap();
+    assert!(matches!(result, Ok(keyp_core::SendOutcome::Completed)));
+    // An explicit decline, not the 3 s wait for a stream that never comes.
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push(event);
+    }
+    assert_eq!(recipient(&seen), Some(None));
 }

@@ -27,7 +27,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::Config;
 use crate::identity_store::load_or_generate;
-use crate::mailbox;
+use crate::{contact, mailbox};
 
 /// How long a published record stays valid (seconds); within the discovery server's max TTL.
 const RECORD_TTL_SECS: u64 = 600;
@@ -65,6 +65,14 @@ pub enum TransferEvent {
     Path { direct: bool },
     /// Bytes transferred so far, counting any already held from an earlier attempt.
     Progress(u64),
+    /// Sending: the files are delivered; now waiting for the recipient to share its identity.
+    Delivered,
+    /// Sending: the recipient's proven identity fingerprint, or `None` if it did not share.
+    Recipient(Option<[u8; 32]>),
+    /// Receiving: we chose to share our identity, but the sender had stopped waiting for it.
+    IdentityNotDelivered,
+    /// Receiving: our identity proof was delivered to the sender.
+    IdentityShared,
 }
 
 /// Why a session failed, in categories a frontend can act on.
@@ -286,6 +294,7 @@ pub async fn send_direct(
     let outcome = send_files(&mut streams.tx, &mut streams.rx, source, progress(&events)).await;
     streams.armed = false;
     let outcome = peer_cancel(&connection, outcome).await;
+    await_recipient(&connection, &outcome, &events).await;
     connection.close();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
     outcome
@@ -311,11 +320,25 @@ async fn serve_one_transfer(
     streams.armed = false;
     // Before our own close, which replaces the peer's close reason.
     let outcome = peer_cancel(&connection, outcome).await;
+    await_recipient(&connection, &outcome, events).await;
     // Close on every outcome: a receiver that refused or failed is waiting for this, so that what
     // it told us is delivered before either side tears down (B10, B27).
     connection.close();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
     outcome
+}
+
+/// After a delivered transfer, give the recipient the chance to share its identity.
+async fn await_recipient(
+    connection: &Connection,
+    outcome: &Result<SendOutcome>,
+    events: &UnboundedSender<TransferEvent>,
+) {
+    if matches!(outcome, Ok(SendOutcome::Completed)) {
+        emit(events, TransferEvent::Delivered);
+        let recipient = contact::sender_exchange(connection).await;
+        emit(events, TransferEvent::Recipient(recipient));
+    }
 }
 
 /// A transfer's streams. While `armed`, dropping them (the session future was dropped
@@ -436,11 +459,14 @@ pub async fn locate_by_code(code: &str, config: &Config) -> Result<ConnectInfo> 
 /// Connect to the sender in `info` through the relay (upgrading to a direct path when possible),
 /// pinning its identity, and receive into `out`. `decide` sees the offer and how many of its
 /// bytes are already here, and says whether to accept. `on_outcome` sees how the transfer ended
-/// as soon as that is known, before the wait for the sender's close.
+/// as soon as that is known, before the wait for the sender's close. After a completed transfer,
+/// `share` is asked (with the sender's fingerprint) whether to prove our identity to the sender;
+/// it may block, but must then use `tokio::task::block_in_place`.
 pub async fn receive(
     info: &ConnectInfo,
     out: &Path,
     decide: impl FnOnce(&Offer, u64) -> bool,
+    share: impl FnOnce(&[u8; 32]) -> bool,
     on_outcome: impl FnOnce(&std::result::Result<ReceiveResult, CoreError>),
     events: UnboundedSender<TransferEvent>,
 ) -> Result<ReceiveResult> {
@@ -470,12 +496,29 @@ pub async fn receive(
     drop(watcher);
     streams.armed = false;
     on_outcome(&result);
+    if matches!(result, Ok(ReceiveResult::Completed { .. })) {
+        // The identity is loaded (or created) only once the user chose to share it.
+        let decide = || {
+            if !share(&info.id_fingerprint) {
+                return None;
+            }
+            load_or_generate()
+                .map_err(|e| tracing::warn!("not sharing identity: {e:#}"))
+                .ok()
+        };
+        match contact::receiver_exchange(&connection, decide).await {
+            contact::Exchange::Undelivered => emit(&events, TransferEvent::IdentityNotDelivered),
+            contact::Exchange::Shared => emit(&events, TransferEvent::IdentityShared),
+            _ => {}
+        }
+    }
     await_sender_close(&connection, &mut streams.tx, &result).await;
     peer_cancel(&connection, result).await
 }
 
 /// Dev/LAN mode: connect straight to a sender at `addr` and receive into `out`. The sender's
 /// identity is not checked; its fingerprint is reported as [`TransferEvent::PeerFingerprint`].
+/// Our identity is never shared with an unverified sender.
 pub async fn receive_direct(
     addr: SocketAddr,
     out: &Path,
@@ -500,6 +543,9 @@ pub async fn receive_direct(
     .await;
     streams.armed = false;
     on_outcome(&result);
+    if matches!(result, Ok(ReceiveResult::Completed { .. })) {
+        contact::receiver_decline(&connection).await;
+    }
     await_sender_close(&connection, &mut streams.tx, &result).await;
     peer_cancel(&connection, result).await
 }

@@ -122,6 +122,31 @@ Run both commands again (the key or code will be new) with the same `--out`. Onl
 sent, and every file is still verified in full. Partial data waits in `.keyp-part-…` for a day;
 after that the next `recv` into the same directory deletes it.
 
+### Contacts
+
+After a transfer, the receiver can show the sender who it is. The sender gets a fingerprint it
+can verify (the proof is a signature tied to that one connection) and may save as a named contact.
+The `share_identity` setting in `config.toml` decides what `recv` does:
+
+| Value | Behavior |
+|-------|----------|
+| `ask` (default) | Ask after every transfer |
+| `contacts` | Share without asking with senders you have named; ask for the rest |
+| `never` | Never share, never ask |
+
+```sh
+keyp recv kp_… --share-identity      # share this time, no question
+keyp recv kp_… --no-share-identity   # do not share, no question
+keyp identity show                   # print this machine's fingerprint
+keyp identity export backup.pem      # copy the secret key to a new file (keep it private)
+keyp identity import backup.pem      # restore it; --force replaces a different identity (backed up)
+keyp trust add alice <fingerprint>   # name a contact; also: keyp trust list | remove
+```
+
+Nothing about you is revealed unless you say yes (or set `contacts` and have named that sender).
+Peers on 0.3.x still transfer; they just never see the question (a new sender waits up to 3 s
+for an old receiver before finishing).
+
 ### Waiting limits
 
 `send` waits 10 minutes for a receiver, and the receiver has 10 minutes to answer `accept?`.

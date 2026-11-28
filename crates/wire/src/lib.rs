@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+pub mod contact;
 pub mod discovery;
 pub mod ice;
 pub mod mailbox;

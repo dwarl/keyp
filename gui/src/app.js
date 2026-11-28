@@ -1,4 +1,4 @@
-// keyp window: send by short code, receive by code or kp_ key, settings.
+// keyp window: send by short code, receive by code or kp_ key, contacts, settings.
 // Everything a peer controls (file names, labels, messages) goes into the page as text, never HTML.
 
 const { invoke, Channel } = window.__TAURI__.core;
@@ -112,7 +112,7 @@ function tintOf(ext) {
 // ---- state -------------------------------------------------------------------------------------
 
 const state = {
-  mode: 'send', // 'send' | 'receive' | 'settings'
+  mode: 'send', // 'send' | 'receive' | 'contacts' | 'settings'
   back: 'send',
   dragging: false,
   settings: null,
@@ -120,14 +120,57 @@ const state = {
   checks: null,
   send: freshSend(),
   recv: freshRecv(),
+  contacts: freshContacts(),
 };
 
 function freshSend(items = []) {
-  return { phase: 'idle', items, code: null, codeAt: 0, total: 0, files: 0, xfer: null, error: null };
+  return {
+    phase: 'idle',
+    items,
+    code: null,
+    codeAt: 0,
+    total: 0,
+    files: 0,
+    xfer: null,
+    error: null,
+    delivered: false,
+    recipient: undefined, // set by the 'recipient' event: { fingerprint, name }
+    save: freshSave(),
+  };
 }
 
 function freshRecv(input = '') {
-  return { phase: 'idle', input, offer: null, connected: false, xfer: null, result: null, error: null, notice: null };
+  return {
+    phase: 'idle',
+    input,
+    offer: null,
+    connected: false,
+    xfer: null,
+    result: null,
+    error: null,
+    notice: null,
+    shareQ: null, // { name, fingerprint } while the share question is on screen
+    shareAnswer: null,
+    shareNotDelivered: false,
+    shareDelivered: false,
+    save: freshSave(),
+  };
+}
+
+function freshSave() {
+  return { name: '', saved: null, skipped: false, error: null };
+}
+
+function freshContacts() {
+  return {
+    list: [],
+    renaming: null, // fingerprint being renamed
+    renameText: '',
+    add: { name: '', fingerprint: '' },
+    confirm: null, // { text, run } awaiting an explicit yes
+    msg: null,
+    error: null,
+  };
 }
 
 function freshTransfer(total, done = 0) {
@@ -177,7 +220,8 @@ async function startSend() {
     await invoke('send', { paths: s.items.map((i) => i.path), events });
     s.phase = 'done';
   } catch (e) {
-    if (e?.kind === 'cancelled') s.phase = 'idle';
+    // Dismissing the post-delivery wait still leaves a delivered transfer.
+    if (e?.kind === 'cancelled') s.phase = s.delivered ? 'done' : 'idle';
     else {
       s.phase = 'error';
       s.error = e;
@@ -211,6 +255,13 @@ function onSendEvent(ev) {
     case 'progress':
       if (s.xfer) track(s.xfer, ev.done);
       return updateTransfer(s.xfer);
+    case 'delivered':
+      s.delivered = true;
+      s.phase = 'delivered';
+      break;
+    case 'recipient':
+      s.recipient = { fingerprint: ev.fingerprint, name: ev.name };
+      break;
     default:
       return;
   }
@@ -271,8 +322,38 @@ function onRecvEvent(ev) {
     case 'progress':
       if (r.xfer) track(r.xfer, ev.done);
       return updateTransfer(r.xfer);
+    case 'shareQuestion':
+      // May arrive before the last progress update; the transfer view picks up where it left off.
+      r.shareQ = { name: ev.senderName, fingerprint: ev.senderFingerprint };
+      break;
+    case 'shareNotDelivered':
+      r.shareNotDelivered = true;
+      break;
+    case 'shareDelivered':
+      r.shareDelivered = true;
+      break;
     default:
       return;
+  }
+  render();
+}
+
+async function answerShare(share) {
+  const r = state.recv;
+  r.shareQ = null;
+  r.shareAnswer = share;
+  render();
+  await invoke('answer_share', { share });
+}
+
+async function saveSender(r) {
+  const save = r.save;
+  try {
+    await invoke('save_contact', { name: save.name, fingerprint: r.offer.senderFingerprint });
+    save.saved = save.name.trim();
+    save.error = null;
+  } catch (e) {
+    save.error = errorText(e);
   }
   render();
 }
@@ -552,11 +633,20 @@ function viewSend() {
         actions: [cancel],
         after: () => updateTransfer(s.xfer),
       };
+    case 'delivered':
+      return {
+        body: [
+          hero('Delivered', fmtBytes(s.total), pill('blue', 'Delivered — waiting for the recipient…', 'spinner', true)),
+          grid(sendTiles(false), { dim: true }),
+        ],
+        actions: [h('button', { class: 'btn', onClick: () => invoke('cancel') }, 'Dismiss')],
+      };
     case 'done':
       return {
         body: [
           hero(`Sent ${plural(s.files, 'file')}`, fmtBytes(s.total), pill('green', 'Delivered and verified', 'check')),
           grid(sendTiles(false)),
+          recipientNote(s),
         ],
         actions: [
           h(
@@ -596,6 +686,73 @@ function viewSend() {
         ],
       };
   }
+}
+
+function nameForm(save, placeholder, onSave, onSkip) {
+  const input = h('input', {
+    class: 'text-input',
+    placeholder,
+    value: save.name,
+    spellcheck: 'false',
+    autocomplete: 'off',
+    onInput: (e) => {
+      save.name = e.target.value;
+      document.getElementById('save-btn').disabled = !save.name.trim();
+    },
+    onKeydown: (e) => e.key === 'Enter' && save.name.trim() && onSave(),
+  });
+  return h(
+    'div',
+    { class: 'inline-form' },
+    input,
+    h('button', { class: 'btn small primary', id: 'save-btn', onClick: onSave, disabled: !save.name.trim() }, 'Save'),
+    onSkip && h('button', { class: 'btn small', onClick: onSkip }, 'Skip'),
+  );
+}
+
+/// What the sender learns about the recipient after delivery (text only: names come from disk).
+function recipientNote(s) {
+  const r = s.recipient;
+  if (!r) return null;
+  if (r.name) return h('div', { class: 'note' }, `received by ${r.name}`);
+  if (!r.fingerprint) return h('div', { class: 'note' }, 'Recipient did not share their identity');
+  if (s.save.saved) return h('div', { class: 'note' }, `Saved as ${s.save.saved}`);
+  if (s.save.skipped) return h('div', { class: 'note' }, 'Recipient shared their identity');
+  return h(
+    'div',
+    { class: 'note-block' },
+    h('div', { class: 'note' }, `Recipient shared their identity (${r.fingerprint.slice(0, 16)}…)`),
+    nameForm(
+      s.save,
+      'Name this contact',
+      async () => {
+        try {
+          await invoke('save_contact', { name: s.save.name, fingerprint: r.fingerprint });
+          s.save.saved = s.save.name.trim();
+        } catch (e) {
+          s.save.error = errorText(e);
+        }
+        render();
+      },
+      () => {
+        s.save.skipped = true;
+        render();
+      },
+    ),
+    s.save.error && h('div', { class: 'note error' }, s.save.error),
+  );
+}
+
+function senderSaveForm(r) {
+  if (r.offer?.senderName) return null;
+  if (r.save.saved) return h('div', { class: 'note' }, `Saved sender as ${r.save.saved}`);
+  return h(
+    'div',
+    { class: 'note-block' },
+    h('div', { class: 'note' }, 'Save sender as contact'),
+    nameForm(r.save, 'Name', () => saveSender(r)),
+    r.save.error && h('div', { class: 'note error' }, r.save.error),
+  );
 }
 
 function viewReceive() {
@@ -679,6 +836,20 @@ function viewReceive() {
       };
     }
     case 'transfer':
+      if (r.shareQ) {
+        queueMicrotask(() => document.getElementById('share-no')?.focus());
+        return {
+          body: [
+            hero('Files received', fmtBytes(r.offer.total), pill('green', 'Verified', 'check')),
+            h('div', { class: 'question' }, `Show your identity to ${r.shareQ.name || `${r.shareQ.fingerprint.slice(0, 16)}…`} so they can save you?`),
+            senderSaveForm(r),
+          ],
+          actions: [
+            h('button', { class: 'btn', id: 'share-no', onClick: () => answerShare(false) }, 'No'),
+            h('button', { class: 'btn primary', onClick: () => answerShare(true) }, 'Yes'),
+          ],
+        };
+      }
       return {
         body: [...transferView('Receiving', r.xfer), grid(offerTiles(r.offer), { dim: true, more: r.offer.more })],
         actions: [cancel],
@@ -695,6 +866,9 @@ function viewReceive() {
           grid(tiles, { more: res.more }),
           h('div', { class: 'note' }, `Saved to ${folder}. Click a tile to show it.`),
           res.more > 0 && h('div', { class: 'note' }, `…and ${res.more} more not shown.`),
+          r.shareDelivered && h('div', { class: 'note' }, 'Your identity was shared.'),
+          r.shareNotDelivered && h('div', { class: 'note' }, 'The sender did not wait for your identity.'),
+          senderSaveForm(r),
         ],
         actions: [
           h('button', { class: 'btn', onClick: () => res.items[0] && invoke('reveal', { path: res.items[0].path }) }, icon('folder'), 'Show in Finder'),
@@ -771,6 +945,26 @@ function viewSettings() {
     },
   });
 
+  const choice = (value, label) =>
+    h(
+      'button',
+      {
+        class: `choice${s.shareIdentity === value ? ' on' : ''}`,
+        role: 'radio',
+        'aria-checked': String(s.shareIdentity === value),
+        onClick: (e) => {
+          s.shareIdentity = value;
+          for (const b of e.currentTarget.parentNode.children) {
+            const on = b === e.currentTarget;
+            b.classList.toggle('on', on);
+            b.setAttribute('aria-checked', String(on));
+          }
+        },
+      },
+      h('span', { class: 'radio' }),
+      h('span', {}, label),
+    );
+
   return {
     body: [
       state.settingsBanner && h('div', { class: 'banner' }, 'Set your keyp server to start sending and receiving.'),
@@ -798,6 +992,14 @@ function viewSettings() {
           strict,
         ),
       ),
+      h('div', { class: 'section-title' }, 'After a transfer, show my identity to the sender'),
+      h(
+        'div',
+        { class: 'card', role: 'radiogroup' },
+        choice('ask', 'Ask'),
+        choice('never', 'Never'),
+        choice('contacts', 'Automatically to named contacts'),
+      ),
       h('div', { class: 'section-title' }, 'This device'),
       h(
         'div',
@@ -810,6 +1012,211 @@ function viewSettings() {
       h('button', { class: 'btn primary', onClick: saveSettings }, icon('check'), 'Save'),
     ],
   };
+}
+
+// ---- contacts ----------------------------------------------------------------------------------
+
+async function loadContacts() {
+  const c = state.contacts;
+  try {
+    c.list = await invoke('list_contacts');
+  } catch (e) {
+    c.error = errorText(e);
+  }
+}
+
+/// Run a contacts action, then refresh the list; failures show in the view.
+async function contactsAct(fn, msg) {
+  const c = state.contacts;
+  c.error = null;
+  c.msg = null;
+  try {
+    await fn();
+    if (msg !== undefined) c.msg = msg;
+  } catch (e) {
+    c.error = errorText(e);
+  }
+  await loadContacts();
+  render();
+}
+
+function ask(text, run) {
+  state.contacts.confirm = { text, run };
+  render();
+}
+
+function exportIdentity() {
+  contactsAct(async () => {
+    const path = await dialog.save({ defaultPath: 'keyp-identity.pem' });
+    if (!path) throw { message: 'Export cancelled.' };
+    try {
+      await invoke('export_identity', { path });
+    } catch (e) {
+      if (/exists/i.test(String(e?.message ?? e))) {
+        throw { message: 'A file with that name already exists — choose a new name.' };
+      }
+      throw e;
+    }
+  }, 'Identity exported.');
+}
+
+function importIdentity() {
+  contactsAct(async () => {
+    const path = await dialog.open({ multiple: false, directory: false });
+    if (!path) throw { message: 'Import cancelled.' };
+    await runImport(path, false);
+  });
+}
+
+async function runImport(path, force) {
+  const c = state.contacts;
+  try {
+    await invoke('import_identity', { path, force });
+    c.msg = 'Restart the app to use the imported identity.';
+  } catch (e) {
+    if (e?.kind === 'busy') throw { message: 'Finish the transfer first.' };
+    if (!force && /identity differs/.test(e?.message || '')) {
+      ask('This replaces your current identity. The current one is backed up. Continue?', async () => {
+        await contactsAct(() => runImport(path, true));
+      });
+      return;
+    }
+    throw e;
+  }
+}
+
+function viewContacts() {
+  const c = state.contacts;
+  const shortFp = (fp) => `${fp.slice(0, 16)}…`;
+
+  const row = (contact) => {
+    const key = contact.fingerprint;
+    const renaming = c.renaming === key;
+    return h(
+      'div',
+      { class: 'field contact' },
+      h(
+        'div',
+        { class: 'grow' },
+        renaming
+          ? h('input', {
+              class: 'text-input',
+              value: c.renameText,
+              placeholder: 'Name',
+              spellcheck: 'false',
+              onInput: (e) => (c.renameText = e.target.value),
+              onKeydown: (e) => {
+                if (e.key === 'Enter') renameContact(contact);
+                if (e.key === 'Escape') {
+                  c.renaming = null;
+                  render();
+                }
+              },
+            })
+          : h('div', { class: 'contact-name' }, contact.name || 'Unnamed'),
+        h('small', { class: 'mono-small', title: key }, `${shortFp(key)} · first seen ${new Date(contact.firstSeen * 1000).toLocaleDateString()}`),
+      ),
+      renaming
+        ? [
+            h('button', { class: 'btn small primary', onClick: () => renameContact(contact) }, 'Save'),
+            h('button', { class: 'btn small', onClick: () => { c.renaming = null; render(); } }, 'Cancel'),
+          ]
+        : [
+            h('button', { class: 'btn small', onClick: () => { c.renaming = key; c.renameText = contact.name || ''; render(); } }, 'Rename'),
+            h('button', { class: 'btn small', onClick: () => ask(`Delete ${contact.name || 'this contact'}?`, () => contactsAct(() => invoke('remove_contact', { key }))) }, 'Delete'),
+          ],
+    );
+  };
+
+  const addName = h('input', {
+    class: 'text-input',
+    placeholder: 'Name',
+    value: c.add.name,
+    spellcheck: 'false',
+    onInput: (e) => (c.add.name = e.target.value),
+  });
+  const addFp = h('input', {
+    class: 'text-input',
+    placeholder: 'Fingerprint (64 hex characters)',
+    value: c.add.fingerprint,
+    spellcheck: 'false',
+    autocomplete: 'off',
+    onInput: (e) => (c.add.fingerprint = e.target.value),
+  });
+
+  return {
+    body: [
+      c.confirm &&
+        h(
+          'div',
+          { class: 'note-block' },
+          h('div', { class: 'note' }, c.confirm.text),
+          h(
+            'div',
+            { class: 'inline-form' },
+            h('button', { class: 'btn small', onClick: () => { c.confirm = null; render(); } }, 'Cancel'),
+            h('button', { class: 'btn small primary', onClick: () => { const run = c.confirm.run; c.confirm = null; run(); } }, 'Confirm'),
+          ),
+        ),
+      c.error && h('div', { class: 'note error' }, c.error),
+      c.msg && h('div', { class: 'note' }, c.msg),
+      h('div', { class: 'section-title' }, 'Contacts'),
+      c.list.length
+        ? h('div', { class: 'card' }, c.list.map(row))
+        : h('div', { class: 'note' }, 'No contacts yet.'),
+      h('div', { class: 'section-title' }, 'Add by fingerprint'),
+      h(
+        'div',
+        { class: 'card' },
+        h('div', { class: 'field' }, addName),
+        h('div', { class: 'field' }, addFp),
+        h(
+          'div',
+          { class: 'field' },
+          h('div', { class: 'grow' }),
+          h(
+            'button',
+            {
+              class: 'btn small primary',
+              onClick: () =>
+                contactsAct(async () => {
+                  await invoke('save_contact', { name: c.add.name, fingerprint: c.add.fingerprint });
+                  c.add = { name: '', fingerprint: '' };
+                }),
+            },
+            'Add',
+          ),
+        ),
+      ),
+      h('div', { class: 'section-title' }, 'Identity'),
+      h('div', { class: 'note warn' }, 'This file is your secret key. Keep it private.'),
+    ],
+    actions: [
+      h('button', { class: 'btn', onClick: copyFingerprint }, icon('copy'), 'Copy my fingerprint'),
+      h('button', { class: 'btn', onClick: exportIdentity }, icon('up'), 'Export identity…'),
+      h('button', { class: 'btn', onClick: importIdentity }, icon('down'), 'Import identity…'),
+    ],
+  };
+}
+
+function renameContact(contact) {
+  const c = state.contacts;
+  const name = c.renameText;
+  c.renaming = null;
+  contactsAct(async () => {
+    await invoke('save_contact', { name, fingerprint: contact.fingerprint });
+  });
+}
+
+async function copyFingerprint() {
+  try {
+    await navigator.clipboard.writeText(state.settings.fingerprint);
+    state.contacts.msg = 'Fingerprint copied.';
+    state.contacts.error = null;
+    render();
+  } catch {
+    // Clipboard refused: the fingerprint is shown in Settings.
+  }
 }
 
 // ---- settings ----------------------------------------------------------------------------------
@@ -845,8 +1252,14 @@ async function checkConnection() {
 
 // ---- chrome ------------------------------------------------------------------------------------
 
-function switchMode(mode) {
+async function switchMode(mode) {
   state.mode = mode;
+  if (mode === 'contacts') {
+    state.contacts.error = null;
+    state.contacts.msg = null;
+    state.contacts.confirm = null;
+    await loadContacts();
+  }
   render();
 }
 
@@ -887,7 +1300,13 @@ function render() {
   );
   document.getElementById('settings-btn').style.visibility = settings ? 'hidden' : 'visible';
 
-  const view = settings ? viewSettings() : state.mode === 'send' ? viewSend() : viewReceive();
+  const view = settings
+    ? viewSettings()
+    : state.mode === 'send'
+      ? viewSend()
+      : state.mode === 'contacts'
+        ? viewContacts()
+        : viewReceive();
   document.getElementById('content').replaceChildren(...view.body.flat().filter(Boolean));
   document.getElementById('actions').replaceChildren(...view.actions);
   view.after?.();
@@ -927,7 +1346,7 @@ async function start() {
     await loadSettings();
   } catch (e) {
     state.settings = {
-      settings: { relayUrl: '', discoveryUrl: '', strict: false },
+      settings: { relayUrl: '', discoveryUrl: '', strict: false, shareIdentity: 'ask' },
       envOverride: false,
       ready: false,
       fingerprint: '',

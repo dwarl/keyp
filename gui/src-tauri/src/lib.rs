@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use keyp_cli::config::{Config, TrustMode};
+use keyp_cli::config::{Config, ShareIdentity, TrustMode};
+use keyp_cli::contact;
 use keyp_cli::display_safe;
 use keyp_cli::session::{self, SessionError, TransferEvent};
 use keyp_cli::trust::{self, Gate, TrustStore};
@@ -59,6 +60,10 @@ enum UiEvent {
         present: u64,
         sender: String,
         new_sender: bool,
+        /// Full lowercase hex, for saving the sender as a contact.
+        sender_fingerprint: String,
+        /// The sender's contact name, if it has one.
+        sender_name: Option<String>,
     },
     Path {
         direct: bool,
@@ -66,6 +71,24 @@ enum UiEvent {
     Progress {
         done: u64,
     },
+    /// Receiving, after the files arrived: share our identity with this sender? Answer with
+    /// [`answer_share`].
+    ShareQuestion {
+        sender: String,
+        sender_fingerprint: String,
+        sender_name: Option<String>,
+    },
+    /// Sending: the files are delivered; waiting for the receiver's identity answer.
+    Delivered,
+    /// Sending: who the receiver proved to be, if it shared; `name` when already a contact.
+    Recipient {
+        fingerprint: Option<String>,
+        name: Option<String>,
+    },
+    /// Receiving: we agreed to share, but the sender no longer waited.
+    ShareNotDelivered,
+    /// Receiving: our identity was delivered to the sender.
+    ShareDelivered,
 }
 
 #[derive(Clone, Serialize)]
@@ -133,6 +156,8 @@ struct Transfer {
     cancel: Mutex<Option<oneshot::Sender<()>>>,
     /// The incoming offer waiting for the page's answer.
     prompt: Arc<Prompt>,
+    /// The post-transfer "share your identity?" question.
+    share_prompt: Arc<Prompt>,
 }
 
 /// An offer shown to the user. The session blocks on it, so a cancel has to end the wait itself:
@@ -174,12 +199,18 @@ impl Prompt {
 }
 
 impl Transfer {
+    fn is_running(&self) -> bool {
+        let cancel = self.cancel.lock().unwrap();
+        cancel.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
     fn begin(&self) -> Result<oneshot::Receiver<()>> {
         let mut cancel = self.cancel.lock().unwrap();
         if cancel.as_ref().is_some_and(|tx| !tx.is_closed()) {
             return Err(Failure::new("busy", "A transfer is already running."));
         }
         self.prompt.cancelled.store(false, Ordering::SeqCst);
+        self.share_prompt.cancelled.store(false, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         *cancel = Some(tx);
         Ok(rx)
@@ -203,6 +234,7 @@ impl Transfer {
     fn cancel(&self) {
         // Unblock a pending offer first: the transfer cannot be dropped while it waits on the answer.
         self.prompt.cancel();
+        self.share_prompt.cancel();
         if let Some(tx) = self.cancel.lock().unwrap().take() {
             let _ = tx.send(());
         }
@@ -312,6 +344,7 @@ async fn receive_into(
     std::fs::create_dir_all(out_dir)
         .map_err(|e| Failure::new("usage", format!("Cannot use that folder: {e}")))?;
     let prompt = transfer.prompt.clone();
+    let share_prompt = transfer.share_prompt.clone();
     let staged = Arc::new(Mutex::new(None::<PathBuf>));
     let accepted_into = staged.clone();
     let result = transfer
@@ -327,6 +360,11 @@ async fn receive_into(
             let dir = keyp_cli::paths::config_dir()?;
             let store = TrustStore::load(&dir)?;
             let fingerprint = info.id_fingerprint;
+            let sender_fingerprint = trust::hex(&fingerprint);
+            let sender_name = store
+                .get(&fingerprint)
+                .and_then(|c| c.name.as_deref())
+                .map(display_safe);
             let (sender, new_sender) = match trust::gate(&store, &fingerprint, config.trust_mode) {
                 Gate::Refuse { .. } => {
                     return Err(Failure::new(
@@ -342,6 +380,10 @@ async fn receive_into(
             };
 
             let ui = events.clone();
+            let share_ui = events.clone();
+            let share_dir = dir.clone();
+            let share_label = sender.clone();
+            let (share_fp, share_name) = (sender_fingerprint.clone(), sender_name.clone());
             let decide = move |offer: &Offer, present: u64| {
                 let show = || {
                     let _ = ui.send(UiEvent::Offer {
@@ -352,6 +394,8 @@ async fn receive_into(
                         present,
                         sender: display_safe(&sender),
                         new_sender,
+                        sender_fingerprint: sender_fingerprint.clone(),
+                        sender_name: sender_name.clone(),
                     });
                 };
                 let accepted = prompt.ask(show, PROMPT_WAIT);
@@ -366,7 +410,22 @@ async fn receive_into(
             };
 
             let (tx, rx) = mpsc::unbounded_channel();
-            let session = session::receive(&info, out_dir, decide, |_| {}, tx);
+            let share_setting = config.share_identity;
+            let share = move |sender_fp: &[u8; 32]| {
+                // An unreadable store counts as empty: the question is asked, nothing is revealed.
+                let store = TrustStore::load(&share_dir).unwrap_or_default();
+                contact::should_share(share_setting, None, &store, sender_fp, || {
+                    let show = || {
+                        let _ = share_ui.send(UiEvent::ShareQuestion {
+                            sender: display_safe(&share_label),
+                            sender_fingerprint: share_fp.clone(),
+                            sender_name: share_name.clone(),
+                        });
+                    };
+                    share_prompt.ask(show, contact::PROMPT_WAIT)
+                })
+            };
+            let session = session::receive(&info, out_dir, decide, share, |_| {}, tx);
             match forward(session, rx, events).await? {
                 ReceiveResult::Rejected => Err(Failure::new("declined", "Declined.")),
                 ReceiveResult::Completed { offer, paths } => Ok(Received {
@@ -396,6 +455,12 @@ async fn receive_into(
 #[tauri::command]
 fn answer(accept: bool, transfer: State<'_, Transfer>) {
     transfer.answer(accept);
+}
+
+/// Answer the "share your identity?" question shown after a completed receive.
+#[tauri::command]
+fn answer_share(share: bool, transfer: State<'_, Transfer>) {
+    transfer.share_prompt.answer(share);
 }
 
 /// Abandon the running transfer. Partial received data stays for a resume.
@@ -456,12 +521,29 @@ fn pass_on(event: TransferEvent, ui: &Channel<UiEvent>, progress: &mut Throttle)
         TransferEvent::PeerAuthenticated => UiEvent::PeerAuthenticated,
         TransferEvent::Connected => UiEvent::Connected,
         TransferEvent::Path { direct } => UiEvent::Path { direct },
+        TransferEvent::Delivered => UiEvent::Delivered,
+        TransferEvent::Recipient(fp) => recipient_event(fp),
+        TransferEvent::IdentityNotDelivered => UiEvent::ShareNotDelivered,
+        TransferEvent::IdentityShared => UiEvent::ShareDelivered,
         // The app neither sends by key nor uses direct mode.
         TransferEvent::Key(_)
         | TransferEvent::Listening { .. }
         | TransferEvent::PeerFingerprint(_) => return,
     };
     let _ = ui.send(event);
+}
+
+fn recipient_event(fp: Option<[u8; 32]>) -> UiEvent {
+    let name = fp.and_then(|fp| {
+        let dir = keyp_cli::paths::config_dir().ok()?;
+        let store = TrustStore::load(&dir).ok()?;
+        let name = store.get(&fp)?.name.clone()?;
+        Some(display_safe(&name))
+    });
+    UiEvent::Recipient {
+        fingerprint: fp.map(|fp| trust::hex(&fp)),
+        name,
+    }
 }
 
 #[derive(Default)]
@@ -553,6 +635,8 @@ struct Settings {
     relay_url: String,
     discovery_url: String,
     strict: bool,
+    #[serde(default)]
+    share_identity: ShareIdentity,
 }
 
 #[derive(Serialize)]
@@ -574,6 +658,7 @@ impl Settings {
             relay_url: config.relay_url.clone().unwrap_or_default(),
             discovery_url: config.discovery_url.clone().unwrap_or_default(),
             strict: config.trust_mode == TrustMode::Strict,
+            share_identity: config.share_identity,
         }
     }
 
@@ -587,6 +672,7 @@ impl Settings {
             } else {
                 TrustMode::Tofu
             },
+            share_identity: self.share_identity,
         }
     }
 }
@@ -599,6 +685,7 @@ struct ConfigFile<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     discovery_url: Option<&'a str>,
     trust_mode: &'static str,
+    share_identity: ShareIdentity,
 }
 
 #[tauri::command]
@@ -622,12 +709,118 @@ fn save_settings(settings: Settings) -> Result<()> {
         relay_url: config.relay_url.as_deref(),
         discovery_url: config.discovery_url.as_deref(),
         trust_mode: if settings.strict { "strict" } else { "tofu" },
+        share_identity: config.share_identity,
     };
     let text = toml::to_string(&file).map_err(anyhow::Error::from)?;
     let dir = keyp_cli::paths::config_dir()?;
     std::fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
     std::fs::write(dir.join("config.toml"), text).map_err(anyhow::Error::from)?;
     Ok(())
+}
+
+// ---- contacts and identity --------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContactView {
+    /// Lowercase hex.
+    fingerprint: String,
+    name: Option<String>,
+    first_seen: u64,
+}
+
+fn contact_views(store: &TrustStore) -> Vec<ContactView> {
+    store
+        .list()
+        .iter()
+        .map(|c| ContactView {
+            fingerprint: trust::hex(&c.fingerprint),
+            name: c.name.as_deref().map(display_safe),
+            first_seen: c.first_seen,
+        })
+        .collect()
+}
+
+fn load_store() -> Result<(PathBuf, TrustStore)> {
+    let dir = keyp_cli::paths::config_dir()?;
+    let store = TrustStore::load(&dir)?;
+    Ok((dir, store))
+}
+
+#[tauri::command]
+fn list_contacts() -> Result<Vec<ContactView>> {
+    Ok(contact_views(&load_store()?.1))
+}
+
+/// Name a sender; the only way the app writes a contact on the sending side.
+#[tauri::command]
+fn save_contact(name: String, fingerprint: String) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Failure::new("usage", "Enter a name."));
+    }
+    let fp = trust::parse_fingerprint(&fingerprint)
+        .map_err(|e| Failure::new("usage", format!("{e:#}")))?;
+    let (dir, mut store) = load_store()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    store
+        .add(name, fp, now)
+        .map_err(|e| Failure::new("usage", format!("{e:#}")))?;
+    store.save(&dir)?;
+    Ok(())
+}
+
+/// Remove by name or hex fingerprint.
+#[tauri::command]
+fn remove_contact(key: String) -> Result<()> {
+    let (dir, mut store) = load_store()?;
+    if !store.remove(&key)? {
+        return Err(Failure::new("usage", "No such contact."));
+    }
+    store.save(&dir)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn export_identity(path: PathBuf) -> Result<()> {
+    keyp_cli::identity_store::export_to(&path)?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportView {
+    old: Option<String>,
+    new: String,
+    /// Where the replaced identity was kept.
+    backup: Option<String>,
+}
+
+#[tauri::command]
+fn import_identity(
+    path: PathBuf,
+    force: bool,
+    transfer: State<'_, Transfer>,
+) -> Result<ImportView> {
+    import_identity_checked(&path, force, &transfer)
+}
+
+/// Swapping the identity under a running transfer would split it across two identities.
+fn import_identity_checked(path: &Path, force: bool, transfer: &Transfer) -> Result<ImportView> {
+    if transfer.is_running() {
+        return Err(Failure::new(
+            "busy",
+            "A transfer is running. Import the identity when it ends.",
+        ));
+    }
+    let done = keyp_cli::identity_store::import_from(path, force)?;
+    Ok(ImportView {
+        old: done.old.map(|fp| trust::hex(&fp)),
+        new: trust::hex(&done.new),
+        backup: done.backup.map(|p| display_safe(&p.display().to_string())),
+    })
 }
 
 #[derive(Serialize)]
@@ -690,7 +883,13 @@ pub fn run() {
             send,
             receive,
             answer,
+            answer_share,
             cancel,
+            list_contacts,
+            save_contact,
+            remove_contact,
+            export_identity,
+            import_identity,
             inspect,
             get_settings,
             save_settings,
@@ -705,6 +904,73 @@ pub fn run() {
 mod tests {
     use super::*;
     use tauri::ipc::InvokeResponseBody;
+
+    /// Tests that set process-wide environment variables run one at a time.
+    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The first event of `kind` the page saw.
+    fn first_of(events: &Mutex<Vec<serde_json::Value>>, kind: &str) -> Option<serde_json::Value> {
+        let seen = events.lock().unwrap();
+        seen.iter().find(|e| e["type"] == kind).cloned()
+    }
+
+    #[test]
+    fn save_settings_keeps_share_identity() {
+        let _env = ENV.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("KEYP_CONFIG_DIR", dir.path());
+        for want in [
+            ShareIdentity::Never,
+            ShareIdentity::Contacts,
+            ShareIdentity::Ask,
+        ] {
+            save_settings(Settings {
+                relay_url: "r:1".into(),
+                discovery_url: "d:2".into(),
+                strict: true,
+                share_identity: want,
+            })
+            .unwrap();
+            let config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.share_identity, want);
+            assert_eq!(Settings::from_file(&config).share_identity, want);
+            assert_eq!(config.trust_mode, TrustMode::Strict);
+        }
+    }
+
+    #[test]
+    fn contact_view_lists_named_and_unnamed() {
+        let _env = ENV.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("KEYP_CONFIG_DIR", dir.path());
+        let mut store = TrustStore::default();
+        store.record_tofu([1; 32], 5);
+        store.add("alice", [2; 32], 9).unwrap();
+        store.save(dir.path()).unwrap();
+
+        let views = list_contacts().unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].fingerprint, trust::hex(&[1; 32]));
+        assert_eq!(views[0].name, None);
+        assert_eq!(views[0].first_seen, 5);
+        assert_eq!(views[1].name.as_deref(), Some("alice"));
+
+        save_contact("bob".into(), trust::hex(&[1; 32])).unwrap();
+        assert!(save_contact("alice".into(), trust::hex(&[3; 32])).is_err());
+        assert!(save_contact(" ".into(), trust::hex(&[3; 32])).is_err());
+        assert_eq!(list_contacts().unwrap()[0].name.as_deref(), Some("bob"));
+        remove_contact("bob".into()).unwrap();
+        assert_eq!(list_contacts().unwrap().len(), 1);
+        assert!(remove_contact("bob".into()).is_err());
+    }
+
+    #[test]
+    fn import_refused_while_busy() {
+        let transfer = Transfer::default();
+        let _running = transfer.begin().unwrap();
+        let err = import_identity_checked(Path::new("/nonexistent"), true, &transfer).unwrap_err();
+        assert_eq!(err.kind, "busy");
+    }
 
     /// A page stand-in: collects events as JSON and hands each to `react`.
     fn page(
@@ -820,6 +1086,7 @@ mod tests {
     // One test, because the endpoints and config dir are process-wide environment variables.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_window_backend_sends_receives_declines_and_cancels() {
+        let _env = ENV.lock().await;
         let relay_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay_socket.local_addr().unwrap();
         tokio::spawn(async move {
@@ -851,6 +1118,7 @@ mod tests {
             relay_url: "typed-relay:3".into(),
             discovery_url: String::new(),
             strict: true,
+            share_identity: ShareIdentity::Ask,
         })
         .await;
         assert!(checks.iter().any(|c| c.name == "relay reachable" && c.ok));
@@ -878,6 +1146,8 @@ mod tests {
                 assert_eq!(e["files"], 3);
                 assert_eq!(e["newSender"], true);
                 answering.answer(true);
+            } else if e["type"] == "shareQuestion" {
+                answering.share_prompt.answer(true);
             }
         });
         let out = dir.path().join("out1");
@@ -931,6 +1201,17 @@ mod tests {
             "the final progress is flushed"
         );
 
+        // Agreeing to the share question proves our identity to the sender.
+        assert!(sent_types.contains(&"delivered".to_string()));
+        let recipient = first_of(&sent_events, "recipient").expect("sender saw the recipient");
+        assert_eq!(
+            recipient["fingerprint"],
+            keyp_cli::identity_store::load_or_generate()
+                .unwrap()
+                .fingerprint()
+        );
+        assert!(first_of(&recv_events, "shareQuestion").is_some());
+
         // 2. Declined: the sender is told, nothing is written; the sender is now known.
         let (send, code, _, _) = start_send(vec![single.clone()]).await;
         let receiver = Arc::new(Transfer::default());
@@ -951,6 +1232,12 @@ mod tests {
 
         // 3. Cancelled while waiting for a receiver.
         let (send, _code, sender, _) = start_send(vec![single.clone()]).await;
+        // Only one transfer at a time.
+        let (busy_events, _) = page(|_| {});
+        let busy = send_by_code(vec![single.clone()], &busy_events, &sender)
+            .await
+            .unwrap_err();
+        assert_eq!(busy.kind, "busy");
         sender.cancel();
         let cancelled = tokio::time::timeout(Duration::from_secs(5), send)
             .await
@@ -982,7 +1269,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(15), send).await;
 
         // 5. An unusable folder is refused before the code is used up.
-        let (send, code, _, _) = start_send(vec![single.clone()]).await;
+        let (send, code, _, sent_events) = start_send(vec![single.clone()]).await;
         let (events, _) = page(|_| {});
         let blocked = dir.path().join("src/note.md/inside");
         let refused = receive_into(&code, &blocked, &events, &Transfer::default())
@@ -994,6 +1281,8 @@ mod tests {
         let (events, _) = page(move |e| {
             if e["type"] == "offer" {
                 answering.answer(true);
+            } else if e["type"] == "shareQuestion" {
+                answering.share_prompt.answer(false);
             }
         });
         let out = dir.path().join("out5");
@@ -1001,6 +1290,35 @@ mod tests {
             .await
             .expect("the code still works");
         send.await.unwrap().unwrap();
+        // Declining reveals nothing: the sender sees an empty recipient.
+        let recipient = first_of(&sent_events, "recipient").expect("sender saw an answer");
+        assert!(recipient["fingerprint"].is_null() && recipient["name"].is_null());
+
+        // 5b. Cancelled while the share question is on screen: the blocked answer is released.
+        let (send, code, _, _) = start_send(vec![single.clone()]).await;
+        let receiver = Arc::new(Transfer::default());
+        let handle = receiver.clone();
+        let (events, _) = page(move |e| {
+            if e["type"] == "offer" {
+                handle.answer(true);
+            } else if e["type"] == "shareQuestion" {
+                let r = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    r.cancel();
+                });
+            }
+        });
+        let out = dir.path().join("out5b");
+        let started = Instant::now();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            receive_into(&code, &out, &events, &receiver),
+        )
+        .await
+        .expect("cancel must release a pending share question");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = tokio::time::timeout(Duration::from_secs(15), send).await;
 
         // 6. Cancelled mid-transfer: the sender is told it was a cancel, the partial data stays.
         let (send, code, _, _) = start_send(vec![big.clone()]).await;
@@ -1031,14 +1349,27 @@ mod tests {
             .unwrap_err();
         assert_eq!(sender_saw.kind, "peerCancelled");
 
-        // 7. Only one transfer at a time.
-        let (send, _code, sender, _) = start_send(vec![single.clone()]).await;
-        let (events, _) = page(|_| {});
-        let busy = send_by_code(vec![single.clone()], &events, &sender)
-            .await
-            .unwrap_err();
-        assert_eq!(busy.kind, "busy");
-        sender.cancel();
-        let _ = send.await;
+        // 7. `never`: no question is asked and nothing is revealed.
+        save_settings(Settings {
+            relay_url: String::new(),
+            discovery_url: String::new(),
+            strict: false,
+            share_identity: ShareIdentity::Never,
+        })
+        .unwrap();
+        let (send, code, _, sent_events) = start_send(vec![single.clone()]).await;
+        let receiver = Arc::new(Transfer::default());
+        let answering = receiver.clone();
+        let (events, recv_events) = page(move |e| {
+            if e["type"] == "offer" {
+                answering.answer(true);
+            }
+        });
+        let out = dir.path().join("out8");
+        receive_into(&code, &out, &events, &receiver).await.unwrap();
+        send.await.unwrap().unwrap();
+        assert!(first_of(&recv_events, "shareQuestion").is_none());
+        let recipient = first_of(&sent_events, "recipient").expect("sender saw an answer");
+        assert!(recipient["fingerprint"].is_null());
     }
 }

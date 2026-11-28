@@ -65,10 +65,15 @@ impl Identity {
             .expect("ed25519 SPKI ends with a 32-byte key")
     }
 
+    /// The private key as PKCS#8 PEM text.
+    pub fn to_pem(&self) -> String {
+        self.key_pair.serialize_pem()
+    }
+
     /// Persist the private key as PKCS#8 PEM at `path`. On Unix the file is created 0600 so the
     /// long-term identity key is not readable by other local users.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let pem = self.key_pair.serialize_pem();
+        let pem = self.to_pem();
         #[cfg(unix)]
         {
             use std::io::Write;
@@ -183,6 +188,15 @@ mod tests {
         let id = Identity::generate().unwrap();
         let key = id.verifying_key();
         assert_eq!(fingerprint_from_ed25519_key(&key), id.id_fingerprint());
+    }
+
+    #[test]
+    fn verifying_key_fingerprint_matches_id_fingerprint() {
+        let id = Identity::generate().unwrap();
+        assert_eq!(
+            fingerprint_from_ed25519_key(&id.verifying_key()),
+            id.id_fingerprint()
+        );
     }
 
     #[test]

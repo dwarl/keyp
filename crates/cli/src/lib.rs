@@ -3,6 +3,7 @@
 //! and any other frontend.
 
 pub mod config;
+pub mod contact;
 pub mod doctor;
 pub mod identity_store;
 pub mod mailbox;

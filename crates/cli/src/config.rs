@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// How `recv` treats an unknown sender. `tofu` = accept + remember; `strict` = refuse unless known.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -15,12 +15,24 @@ pub enum TrustMode {
     Strict,
 }
 
+/// Whether `recv` proves its identity to the sender after a transfer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareIdentity {
+    #[default]
+    Ask,
+    Never,
+    Contacts,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
     pub relay_url: Option<String>,
     pub discovery_url: Option<String>,
     #[serde(default)]
     pub trust_mode: TrustMode,
+    #[serde(default)]
+    pub share_identity: ShareIdentity,
 }
 
 impl Config {
@@ -114,6 +126,42 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "trust_mode = \"paranoid\"\n");
         assert!(Config::load(d.path()).is_err());
+    }
+
+    #[test]
+    fn share_identity_defaults_to_ask() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Config::load(d.path()).unwrap().share_identity,
+            ShareIdentity::Ask
+        );
+    }
+
+    #[test]
+    fn share_identity_parses_all_values() {
+        for (text, want) in [
+            ("ask", ShareIdentity::Ask),
+            ("never", ShareIdentity::Never),
+            ("contacts", ShareIdentity::Contacts),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            write(d.path(), &format!("share_identity = \"{text}\"\n"));
+            assert_eq!(Config::load(d.path()).unwrap().share_identity, want);
+        }
+    }
+
+    #[test]
+    fn unknown_share_identity_is_error() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "share_identity = \"always\"\n");
+        assert!(Config::load(d.path()).is_err());
+    }
+
+    #[test]
+    fn unknown_keys_still_load() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "future_option = true\n");
+        assert!(Config::load(d.path()).is_ok());
     }
 
     #[test]

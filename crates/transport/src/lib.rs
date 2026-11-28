@@ -156,6 +156,26 @@ impl Connection {
         Ok(self.inner.accept_bi().await?)
     }
 
+    /// Open a new unidirectional stream.
+    pub async fn open_uni(&self) -> Result<quinn::SendStream> {
+        Ok(self.inner.open_uni().await?)
+    }
+
+    /// Accept the next unidirectional stream opened by the peer.
+    pub async fn accept_uni(&self) -> Result<quinn::RecvStream> {
+        Ok(self.inner.accept_uni().await?)
+    }
+
+    /// Per-connection value both ends derive from the TLS session (RFC 5705 exporter). Signing it
+    /// binds an identity proof to this exact connection.
+    pub fn identity_binding(&self) -> Result<[u8; 32]> {
+        let mut out = [0u8; 32];
+        self.inner
+            .export_keying_material(&mut out, b"EXPORTER-keyp-identity-v1", b"")
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok(out)
+    }
+
     /// Fingerprint of the peer's identity, derived from the certificate it presented.
     ///
     /// `None` if the peer presented no certificate (e.g. the receiver, which does not authenticate
@@ -489,6 +509,56 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerCert {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn identity_binding_matches_on_both_sides() {
+        let identity = Identity::generate().unwrap();
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accept = tokio::spawn(async move { (server.accept().await.unwrap(), server) });
+        let client_conn = connect(addr).await.unwrap();
+        let (server_conn, _server) = accept.await.unwrap();
+        assert_eq!(
+            server_conn.identity_binding().unwrap(),
+            client_conn.identity_binding().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_binding_differs_between_connections() {
+        let identity = Identity::generate().unwrap();
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let a = server.accept().await.unwrap();
+            let b = server.accept().await.unwrap();
+            (a, b, server)
+        });
+        let first = connect(addr).await.unwrap();
+        let second = connect(addr).await.unwrap();
+        let _held = accept.await.unwrap();
+        assert_ne!(
+            first.identity_binding().unwrap(),
+            second.identity_binding().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn uni_stream_round_trip() {
+        let identity = Identity::generate().unwrap();
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            let mut recv = conn.accept_uni().await.unwrap();
+            recv.read_to_end(1024).await.unwrap()
+        });
+        let conn = connect(addr).await.unwrap();
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(b"hi").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(server_task.await.unwrap(), b"hi");
+    }
 
     /// Slow on purpose: outlives quinn's 30 s default idle timeout. Run with `--ignored`.
     #[tokio::test]

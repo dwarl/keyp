@@ -777,3 +777,96 @@ body.dragging .drop-veil {
     transform: rotate(360deg);
   }
 }
+
+/* ---- contacts and sharing ---- */
+
+.btn.small {
+  padding: 5px 13px;
+  font-size: 13px;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+}
+
+.text-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  outline: 0;
+  color: var(--text);
+  font: 14px ui-monospace, "SF Mono", Menlo, monospace;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.text-input::placeholder {
+  color: var(--dim);
+}
+
+.contact {
+  gap: 8px;
+}
+
+.contact-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.mono-small {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.inline-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: var(--radius);
+  background: var(--tile);
+}
+
+.note-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.note.warn {
+  color: #e0b25a;
+}
+
+.question {
+  text-align: center;
+  font-size: 16px;
+  font-weight: 600;
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+}
+
+.choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 14px;
+  text-align: left;
+}
+
+.choice + .choice {
+  border-top: 1px solid var(--line);
+}
+
+.choice .radio {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--dim);
+}
+
+.choice.on .radio {
+  border-color: #5b9e3c;
+  background: radial-gradient(#5b9e3c 45%, transparent 50%);
+}
