@@ -72,6 +72,14 @@ jobs:
           security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          # The Developer ID intermediate is not on the runner; without it the identity is invalid
+          # ("no identity found"). Import Apple's intermediates into the signing keychain.
+          for ca in DeveloperIDG2CA AppleWWDRCAG3; do
+            curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$RUNNER_TEMP/$ca.cer"
+            security import "$RUNNER_TEMP/$ca.cer" -k "$KEYCHAIN" || true
+          done
+          echo "Signing identities in the keychain:"
+          security find-identity -p codesigning "$KEYCHAIN" | sed 's/[0-9A-F]\{40\}/<sha1>/'
           BIN="target/${{ matrix.target }}/release/keyp"
           codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
           codesign --verify --strict --verbose=2 "$BIN"
@@ -189,6 +197,17 @@ jobs:
       - name: Install frontend tooling
         working-directory: gui
         run: npm ci
+
+      - name: Install Apple intermediate certificates (macOS)
+        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
+        shell: bash
+        run: |
+          # tauri-action imports the Developer ID certificate into its own keychain; the
+          # intermediate must be findable too, or codesign reports "no identity found".
+          for ca in DeveloperIDG2CA AppleWWDRCAG3; do
+            curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$RUNNER_TEMP/$ca.cer"
+            sudo security add-certificates -k /Library/Keychains/System.keychain "$RUNNER_TEMP/$ca.cer" || true
+          done
 
       - name: Write the App Store Connect API key (macOS)
         if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
