@@ -6,6 +6,14 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-28
+
+### Fixed
+- **Fast transfers no longer die with "connection lost: timed out".** When the sender pushed data
+  faster than its UDP socket could drain, macOS reported a full send buffer (ENOBUFS) and the
+  connection was torn down on the sender's side; the receiver then timed out. Such send errors are
+  now treated as ordinary packet loss, so QUIC slows down instead of failing.
+
 ### Added
 - **Contacts.** After a transfer the receiver can prove its identity to the sender (a signature
   bound to that connection), and the sender can then save the receiver as a named contact. The

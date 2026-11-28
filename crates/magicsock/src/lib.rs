@@ -291,13 +291,13 @@ impl AsyncUdpSocket for MagicSocket {
         match target {
             Some(addr) => {
                 let frame = crate::direct::encode_data(transmit.contents);
-                self.socket.try_send_to(&frame, addr).map(|_| ())
+                absorb_send_error(self.socket.try_send_to(&frame, addr))
             }
             None => {
                 // Datagrams in flight when the path flips direct<->relay are lost by design:
                 // QUIC treats that as ordinary packet loss and retransmits.
                 let frame = encode_data(&self.session_id, transmit.contents);
-                self.socket.try_send_to(&frame, self.relay_addr).map(|_| ())
+                absorb_send_error(self.socket.try_send_to(&frame, self.relay_addr))
             }
         }
     }
@@ -403,12 +403,58 @@ impl UdpPoller for MagicPoller {
     }
 }
 
+/// Map a UDP send result to what quinn expects from `try_send`.
+///
+/// quinn treats every error other than `WouldBlock` as fatal and kills the connection. But macOS
+/// reports a full socket send buffer as ENOBUFS, and routes can fail transiently; those must be
+/// plain packet loss, which QUIC recovers from and slows down for. This mirrors `quinn-udp`.
+fn absorb_send_error(result: io::Result<usize>) -> io::Result<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+        Err(e) => {
+            tracing::debug!(error = %e, "UDP send failed; dropping the datagram");
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use keyp_wire::relay::RegisterAckBody;
     use std::collections::HashMap;
     use std::time::Duration;
+
+    #[test]
+    fn send_success_is_ok() {
+        assert!(absorb_send_error(Ok(42)).is_ok());
+    }
+
+    #[test]
+    fn would_block_is_passed_to_quinn() {
+        let err = absorb_send_error(Err(io::ErrorKind::WouldBlock.into())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn full_send_buffer_is_packet_loss_not_fatal() {
+        // ENOBUFS: 55 on macOS/BSD, 105 on Linux. quinn treats any non-WouldBlock error as fatal.
+        for code in [55, 105] {
+            assert!(absorb_send_error(Err(io::Error::from_raw_os_error(code))).is_ok());
+        }
+    }
+
+    #[test]
+    fn transient_route_errors_are_packet_loss() {
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+        ] {
+            assert!(absorb_send_error(Err(kind.into())).is_ok());
+        }
+    }
 
     /// A minimal in-process relay: pairs peers by session id, sends `RegisterAck` (with a fixed
     /// token — tokens are not enforced here) on Register, and forwards `Data` and `Signal`
