@@ -258,7 +258,9 @@ pub async fn receiver_handshake(mailbox_addr: SocketAddr, code: &Code) -> Result
     }
     let sealed = client.recv(BODY_KIND_CONNECT_INFO).await?;
     let plain = key.open(SENDER_SIDE, &sealed)?;
-    decode_connect_info(&plain)
+    decode_connect_info(&plain).map_err(|_| {
+        anyhow!("the other side runs an older keyp; both sides need keyp 0.4 or newer")
+    })
 }
 
 /// A confirmation tag is exactly the 32 bytes of a blake3 hash.

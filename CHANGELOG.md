@@ -6,6 +6,38 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-28
+
+### Breaking
+- **Both sides need 0.4.** Protocol 3 and ticket v2: a 0.3.x peer cannot transfer with a 0.4 one
+  (0.4 explains the mismatch; 0.3 may only say "invalid key" or "keyp 0.4 or newer is
+  required"), and old `kp_` keys must be re-issued. The `kp_` key is
+  longer because it now carries a per-send secret. Short codes are unchanged. Compatibility cannot
+  be kept without reopening the hole below.
+
+### Security
+- **Receiver authentication (C1).** The sender used to serve the first peer to finish the
+  handshake, so someone who saw the relay session id (or a malicious relay) could receive the
+  file. Now the receiver must prove a random per-send secret (a MAC over a TLS exporter of that
+  connection, so it cannot be replayed or relayed); the sender sends nothing until it checks out
+  and otherwise closes the connection (fails closed). By key the secret is in the `kp_` key; by
+  code it is inside the PAKE-sealed connection info.
+- Direct mode (`--listen` / `--connect`) stays unauthenticated and is now marked so in the help.
+
+### Added
+- Hashing shows progress, and the transfer speed and remaining time are smoothed so they no longer
+  jump around (CLI and desktop app).
+
+### Changed
+- Hashing before a send is about 9× faster (files are hashed in parallel chunks).
+- A source file that changes while it is being sent stops the send with a clear message and exit
+  code 2.
+- macOS builds are signed and notarized.
+
+### Fixed
+- A connection that drops mid-transfer now says so clearly and how to resume, instead of a raw
+  network error. Local failures (disk full, permissions) keep their own message.
+
 ## [0.3.2] - 2026-11-28
 
 ### Fixed

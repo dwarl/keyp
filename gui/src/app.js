@@ -135,6 +135,7 @@ function freshSend(items = []) {
     xfer: null,
     error: null,
     delivered: false,
+    receiverAuthed: false,
     recipient: undefined, // set by the 'recipient' event: { fingerprint, name }
     save: freshSave(),
   };
@@ -249,6 +250,9 @@ function onSendEvent(ev) {
       break;
     case 'peerAuthenticated':
       s.phase = 'connecting';
+      break;
+    case 'receiverAuthenticated':
+      s.receiverAuthed = true;
       break;
     case 'connected':
       s.phase = 'transfer';
@@ -668,7 +672,7 @@ function viewSend() {
             [
               waiting
                 ? h('span', { class: 'pill blue' }, icon('spinner', 'spin'), h('span', { id: 'countdown' }, countdownText()))
-                : pill('green', 'Receiver joined', 'shield'),
+                : pill('green', s.receiverAuthed ? 'Receiver authenticated' : 'Receiver joined', 'shield'),
               h('button', { class: 'pill', onClick: copyCode, id: 'copy-btn' }, icon('copy'), h('span', {}, 'Copy')),
             ],
             'code',

@@ -169,9 +169,15 @@ impl Connection {
     /// Per-connection value both ends derive from the TLS session (RFC 5705 exporter). Signing it
     /// binds an identity proof to this exact connection.
     pub fn identity_binding(&self) -> Result<[u8; 32]> {
+        self.exporter(b"EXPORTER-keyp-identity-v1")
+    }
+
+    /// 32 bytes of TLS exporter keying material for `label` (empty context): equal on both ends of
+    /// this connection, different per connection and per label.
+    pub fn exporter(&self, label: &[u8]) -> Result<[u8; 32]> {
         let mut out = [0u8; 32];
         self.inner
-            .export_keying_material(&mut out, b"EXPORTER-keyp-identity-v1", b"")
+            .export_keying_material(&mut out, label, b"")
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         Ok(out)
     }
@@ -199,6 +205,12 @@ impl Connection {
         self.inner.close(0u32.into(), b"done");
     }
 
+    /// Close with an application `code` and `reason` the peer can read (see
+    /// [`Connection::closed_by_peer_with`]). Delivery works as for [`Connection::close`].
+    pub fn close_with(&self, code: u32, reason: &[u8]) {
+        self.inner.close(code.into(), reason);
+    }
+
     /// Abandon the connection: close it with [`CANCELLED`], so the peer can tell a deliberate
     /// cancel from a network failure (see [`Connection::cancelled_by_peer`]). Reset open streams
     /// with [`CANCELLED`] first ([`cancel_streams`]): unlike the close, those frames are
@@ -224,10 +236,16 @@ impl Connection {
     /// Whether the peer closed this connection with [`Connection::cancel`]. Ask before closing
     /// it ourselves: a local close replaces the recorded reason.
     pub fn cancelled_by_peer(&self) -> bool {
+        self.closed_by_peer_with(CANCELLED)
+    }
+
+    /// Whether the peer closed this connection with application `code`. Ask before closing it
+    /// ourselves: a local close replaces the recorded reason.
+    pub fn closed_by_peer_with(&self, code: u32) -> bool {
         matches!(
             self.inner.close_reason(),
             Some(quinn::ConnectionError::ApplicationClosed(close))
-                if close.error_code == CANCELLED.into()
+                if close.error_code == code.into()
         )
     }
 
@@ -235,6 +253,14 @@ impl Connection {
     pub async fn closed(&self) {
         let _ = self.inner.closed().await;
     }
+}
+
+/// Whether a connect failed because the peer never answered (handshake timeout).
+pub fn is_timeout(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<quinn::ConnectionError>(),
+        Some(quinn::ConnectionError::TimedOut)
+    )
 }
 
 /// Reset a transfer's streams with [`CANCELLED`] (see [`Connection::cancel`]).

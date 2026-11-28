@@ -44,7 +44,8 @@ enum Command {
     Send {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Dev/LAN mode: listen on this address directly instead of using the relay.
+        /// UNAUTHENTICATED dev/LAN mode: listen on this address directly instead of using the relay;
+        /// anyone who can reach it receives the files.
         #[arg(long)]
         listen: Option<SocketAddr>,
         /// Hand out a short speakable code instead of a kp_ key (PAKE-secured).
@@ -56,7 +57,8 @@ enum Command {
         /// The kp_… key or the short code from the sender.
         #[arg(conflicts_with = "connect")]
         ticket: Option<String>,
-        /// Dev/LAN mode: connect to this sender address directly.
+        /// UNAUTHENTICATED dev/LAN mode: connect to this sender address directly; the sender's
+        /// identity is not verified.
         #[arg(long)]
         connect: Option<SocketAddr>,
         #[arg(long, default_value = ".")]
@@ -127,7 +129,7 @@ enum ConfigAction {
 enum CliError {
     Usage(String),          // 2 — bad invocation / missing configuration
     Network(anyhow::Error), // 3 — relay/discovery/peer unreachable
-    ConnectionLost(String), // 3 — the connection broke after the offer was accepted
+    Explained(String),      // 3 — network-class failure with user-ready copy (no prefix)
     Verification,           // 4 — received bytes failed the BLAKE3 check
     Declined,               // 5 — receiver declined the transfer
     NotFound,               // 6 — key not found or expired
@@ -139,7 +141,7 @@ impl CliError {
         match self {
             CliError::Other(_) => 1,
             CliError::Usage(_) => 2,
-            CliError::Network(_) | CliError::ConnectionLost(_) => 3,
+            CliError::Network(_) | CliError::Explained(_) => 3,
             CliError::Verification => 4,
             CliError::Declined => 5,
             CliError::NotFound => 6,
@@ -151,7 +153,7 @@ impl CliError {
             // May quote a peer-supplied name (e.g. a destination that already exists).
             CliError::Usage(m) => format!("usage: {}", display_safe(m)),
             CliError::Network(e) => format!("network error: {}", display_safe(&format!("{e:#}"))),
-            CliError::ConnectionLost(m) => m.clone(),
+            CliError::Explained(m) => display_safe(m),
             CliError::Verification => {
                 "integrity check failed: the received file did not match its hash".to_string()
             }
@@ -179,7 +181,10 @@ impl From<SessionError> for CliError {
             SessionError::Cancelled => {
                 CliError::Network(anyhow::anyhow!("the other side cancelled the transfer"))
             }
-            e @ SessionError::ConnectionLost { .. } => CliError::ConnectionLost(e.to_string()),
+            e @ (SessionError::ReceiverNotAuthenticated | SessionError::ConnectionLost { .. }) => {
+                CliError::Explained(e.to_string())
+            }
+            SessionError::Explained(m) => CliError::Explained(m),
             SessionError::Other(e) => CliError::Other(e),
         }
     }
@@ -358,7 +363,7 @@ async fn drive<T>(
     session: impl std::future::Future<Output = std::result::Result<T, SessionError>>,
     mut events: UnboundedReceiver<TransferEvent>,
     mut show: impl FnMut(TransferEvent),
-) -> std::result::Result<T, CliError> {
+) -> std::result::Result<T, SessionError> {
     tokio::pin!(session);
     let result = loop {
         tokio::select! {
@@ -369,7 +374,7 @@ async fn drive<T>(
     while let Ok(event) = events.try_recv() {
         show(event);
     }
-    result.map_err(CliError::from)
+    result
 }
 
 /// The progress bar, created when the bytes start to flow, and the latest path label.
@@ -588,8 +593,9 @@ impl Sending {
             }
             TransferEvent::WaitingForReceiver => println!("{}", self.waiting),
             TransferEvent::PeerAuthenticated => {
-                println!("receiver authenticated; transferring...")
+                println!("code accepted; connecting...")
             }
+            TransferEvent::ReceiverAuthenticated => println!("receiver authenticated"),
             TransferEvent::Connected => self.bar.start(self.total),
             TransferEvent::Path { direct } => self.bar.set_path(direct),
             TransferEvent::Progress(n) => self.bar.set_position(n),
@@ -749,6 +755,7 @@ impl Receiving {
             | TransferEvent::Code(_)
             | TransferEvent::WaitingForReceiver
             | TransferEvent::PeerAuthenticated
+            | TransferEvent::ReceiverAuthenticated
             | TransferEvent::Delivered
             | TransferEvent::Recipient(_) => {}
         }
@@ -816,11 +823,11 @@ impl Receiving {
     /// Print the outcome if that has not happened yet, and map it to the exit status.
     fn report(
         &self,
-        result: std::result::Result<ReceiveResult, CliError>,
+        result: std::result::Result<ReceiveResult, SessionError>,
     ) -> std::result::Result<(), CliError> {
         self.announce(result.as_ref().ok());
         if let Err(e) = &result {
-            self.print_partial(matches!(e, CliError::ConnectionLost(_)));
+            self.print_partial(matches!(e, SessionError::ConnectionLost { .. }));
         }
         match result? {
             ReceiveResult::Rejected => Err(CliError::Declined),
@@ -1124,6 +1131,14 @@ mod tests {
             CliError::from(SessionError::Network(anyhow::anyhow!("x"))).code(),
             3
         );
+        assert_eq!(
+            CliError::from(SessionError::Explained("x".into())).code(),
+            3
+        );
+        assert_eq!(
+            CliError::from(SessionError::ReceiverNotAuthenticated).code(),
+            3
+        );
         assert_eq!(CliError::from(SessionError::NotFound).code(), 6);
         assert_eq!(CliError::from(SessionError::Cancelled).code(), 3);
         assert_eq!(
@@ -1179,7 +1194,7 @@ mod tests {
 
         let failed = Receiving::default();
         failed.on_outcome()(&Err(CoreError::Protocol("x".into())));
-        let e = failed.report(Err(CliError::Network(anyhow::anyhow!("x"))));
+        let e = failed.report(Err(SessionError::Network(anyhow::anyhow!("x"))));
         assert_eq!(e.unwrap_err().code(), 3);
     }
 

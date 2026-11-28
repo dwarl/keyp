@@ -30,6 +30,7 @@ fn sample_info() -> ConnectInfo {
         id_fingerprint: [7u8; 32],
         session_id: [9u8; 16],
         relay_addr: "relay.example.com:7824".to_string(),
+        auth_secret: [4u8; 32],
     }
 }
 
@@ -106,6 +107,7 @@ async fn file_transfers_by_code_through_relay_and_discovery() {
         id_fingerprint: pin,
         session_id,
         relay_addr: relay_addr.to_string(),
+        auth_secret: [4u8; 32],
     };
     let send_src = src.clone();
     let sender_task = tokio::spawn(async move {

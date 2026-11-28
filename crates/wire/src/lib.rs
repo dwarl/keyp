@@ -17,7 +17,7 @@ pub mod relay;
 pub mod ticket;
 
 /// Wire protocol version. Bump on any incompatible change to the message formats.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// A socket address in an explicit, version-stable wire form.
 ///

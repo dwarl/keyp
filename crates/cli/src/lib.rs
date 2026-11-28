@@ -9,6 +9,7 @@ pub mod identity_store;
 pub mod mailbox;
 pub mod paths;
 pub mod rate;
+pub mod receiver_auth;
 pub mod session;
 pub mod trust;
 

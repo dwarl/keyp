@@ -54,6 +54,8 @@ enum UiEvent {
     Waiting,
     /// Sending: the receiver proved it knows the code.
     PeerAuthenticated,
+    /// Sending: the receiver proved the per-send secret.
+    ReceiverAuthenticated,
     /// The peer connection is up.
     Connected,
     /// Receiving: what the sender offers; answer with [`answer`].
@@ -135,6 +137,10 @@ impl From<SessionError> for Failure {
             SessionError::Cancelled => {
                 Failure::new("peerCancelled", "The other side cancelled the transfer.")
             }
+            SessionError::ReceiverNotAuthenticated => {
+                Failure::new("receiverNotAuthenticated", e.to_string())
+            }
+            SessionError::Explained(m) => Failure::new("explained", m),
             e @ SessionError::ConnectionLost { .. } => {
                 Failure::new("connectionLost", e.to_string())
             }
@@ -534,6 +540,7 @@ fn pass_on(event: TransferEvent, ui: &Channel<UiEvent>, progress: &mut Throttle)
         TransferEvent::Code(code) => UiEvent::Code { code },
         TransferEvent::WaitingForReceiver => UiEvent::Waiting,
         TransferEvent::PeerAuthenticated => UiEvent::PeerAuthenticated,
+        TransferEvent::ReceiverAuthenticated => UiEvent::ReceiverAuthenticated,
         TransferEvent::Connected => UiEvent::Connected,
         TransferEvent::Path { direct } => UiEvent::Path { direct },
         TransferEvent::Delivered => UiEvent::Delivered,
@@ -927,6 +934,34 @@ mod tests {
     fn first_of(events: &Mutex<Vec<serde_json::Value>>, kind: &str) -> Option<serde_json::Value> {
         let seen = events.lock().unwrap();
         seen.iter().find(|e| e["type"] == kind).cloned()
+    }
+
+    #[test]
+    fn receiver_not_authenticated_maps_to_kind() {
+        let f = Failure::from(SessionError::ReceiverNotAuthenticated);
+        assert_eq!(f.kind, "receiverNotAuthenticated");
+        assert_eq!(
+            f.message,
+            "another device (or a keyp older than 0.4) tried to receive this and failed \
+             authentication; nothing was sent. \
+             Run send again for a new key/code."
+        );
+    }
+
+    #[test]
+    fn explained_errors_keep_their_copy() {
+        for msg in [
+            "the sender rejected this connection (wrong or outdated key/code)",
+            "could not reach the sender \u{2014} it may be offline, or the connection was taken by another device; ask for a new key/code",
+            "the other side runs an older keyp (protocol 2); both sides need keyp 0.4 or newer",
+        ] {
+            let f = Failure::from(SessionError::Explained(msg.into()));
+            assert_eq!(f.kind, "explained");
+            assert_eq!(f.message, msg);
+        }
+        let old = Failure::from(CoreError::IncompatibleVersion(2));
+        assert_eq!(old.kind, "explained");
+        assert!(old.message.contains("older keyp"));
     }
 
     #[test]

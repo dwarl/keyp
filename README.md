@@ -103,6 +103,10 @@ the file is BLAKE3-verified on arrival. The transfer starts over the relay (so i
 NAT) and transparently upgrades to a direct peer-to-peer path when the NATs allow it, falling back
 to the relay otherwise. `keyp` prints the current `path: relayed` / `path: direct` as it goes.
 
+The receiver is authenticated too: the `kp_…` key carries a per-send secret (so it is longer than
+before), and the sender sends nothing until the receiver proves it. Keep the key private; both
+sides need keyp 0.4 or newer.
+
 ### Folders and several files
 
 ```sh
@@ -144,8 +148,6 @@ keyp trust add alice <fingerprint>   # name a contact; also: keyp trust list | r
 ```
 
 Nothing about you is revealed unless you say yes (or set `contacts` and have named that sender).
-Peers on 0.3.x still transfer; they just never see the question (a new sender waits up to 3 s
-for an old receiver before finishing).
 
 ### Waiting limits
 
@@ -180,6 +182,9 @@ keyp recv 7-guitar-revenge --out ./downloads
 ```
 
 ### Usage: direct, by address (dev/LAN)
+
+Direct mode is **UNAUTHENTICATED**: whoever can reach the listening address receives the files, and the receiving side does not
+verify the sender either. Use it only on a trusted network.
 
 ```sh
 keyp keygen                                    # create + print this machine's identity

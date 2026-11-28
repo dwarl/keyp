@@ -23,11 +23,13 @@ use keyp_wire::discovery::{
 };
 use keyp_wire::mailbox::ConnectInfo;
 use keyp_wire::relay::Role;
-use keyp_wire::ticket::{Ticket, TICKET_VERSION};
+use keyp_wire::ticket::{Ticket, OLD_TICKET_MSG, TICKET_VERSION};
 use tokio::sync::mpsc::UnboundedSender;
+use zeroize::Zeroizing;
 
 use crate::config::Config;
 use crate::identity_store::load_or_generate;
+use crate::receiver_auth::{self, AUTH_FAILED};
 use crate::{contact, mailbox};
 
 /// How long a published record stays valid (seconds); within the discovery server's max TTL.
@@ -40,6 +42,12 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const PATH_POLL: Duration = Duration::from_millis(300);
 /// How long a broken transfer waits for the peer's close, to tell a cancel from a failure.
 const CLOSE_REASON_WAIT: Duration = Duration::from_millis(500);
+/// Close reason sent with [`AUTH_FAILED`]; an older receiver shows it as is.
+const AUTH_FAILED_REASON: &[u8] = b"keyp 0.4 or newer is required";
+const REJECTED_MSG: &str = "the sender rejected this connection (wrong or outdated key/code)";
+const HANDSHAKE_TIMEOUT_MSG: &str =
+    "could not reach the sender \u{2014} it may be offline, or the \
+     connection was taken by another device; ask for a new key/code";
 
 /// What a running session reports. The final outcome is the function's return value, not an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +65,8 @@ pub enum TransferEvent {
     WaitingForReceiver,
     /// By code, sending: the receiver proved it knows the code.
     PeerAuthenticated,
+    /// Sending by key or code: the connected receiver proved the per-send secret.
+    ReceiverAuthenticated,
     /// Direct receive: the certificate fingerprint the sender presented (not checked against
     /// anything), or `None` if it presented none.
     PeerFingerprint(Option<String>),
@@ -91,6 +101,16 @@ pub enum SessionError {
     /// The peer abandoned the transfer on purpose.
     #[error("the other side cancelled the transfer")]
     Cancelled,
+    /// Sending: the device that connected did not prove the per-send secret, so nothing was sent
+    /// and the key or code is spent.
+    #[error(
+        "another device (or a keyp older than 0.4) tried to receive this and failed \
+         authentication; nothing was sent. Run send again for a new key/code."
+    )]
+    ReceiverNotAuthenticated,
+    /// A network-class failure whose message is already user-ready (refused or outdated peer).
+    #[error("{0}")]
+    Explained(String),
     /// The connection broke after the offer was accepted; what arrived is kept for a resume.
     #[error("{}", connection_lost_message(*sending))]
     ConnectionLost { sending: bool },
@@ -108,10 +128,10 @@ impl From<CoreError> for SessionError {
     fn from(e: CoreError) -> Self {
         match e {
             // A failure once bytes are flowing is, to the user, a network failure.
-            CoreError::Io(_)
-            | CoreError::Protocol(_)
-            | CoreError::IncompatibleVersion(_)
-            | CoreError::NotConfirmed(_) => SessionError::Network(anyhow::Error::new(e)),
+            CoreError::Io(_) | CoreError::Protocol(_) | CoreError::NotConfirmed(_) => {
+                SessionError::Network(anyhow::Error::new(e))
+            }
+            CoreError::IncompatibleVersion(_) => SessionError::Explained(e.to_string()),
             CoreError::PeerReported(_) => SessionError::Other(anyhow::Error::new(e)),
             CoreError::DestinationExists(_)
             | CoreError::Busy(_)
@@ -157,6 +177,7 @@ pub async fn send_by_key(
     let relay_addr = resolve(&relay_url).await.map_err(SessionError::Network)?;
 
     let session_id = new_session_id()?;
+    let auth_secret = new_auth_secret()?;
     let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
         .await
         .map_err(SessionError::Network)?;
@@ -191,6 +212,7 @@ pub async fn send_by_key(
         version: TICKET_VERSION,
         id_fingerprint: identity.id_fingerprint(),
         session_id,
+        auth_secret: *auth_secret,
         content_hash: None,
     }
     .encode()?;
@@ -210,7 +232,7 @@ pub async fn send_by_key(
     emit(&events, TransferEvent::Key(ticket));
     emit(&events, TransferEvent::WaitingForReceiver);
 
-    let outcome = serve_one_transfer(&server, magic, source, &events).await;
+    let outcome = serve_one_transfer(&server, magic, &auth_secret, source, &events).await;
     unpublish.now().await;
     outcome
 }
@@ -258,6 +280,7 @@ pub async fn send_by_code(
     let relay_addr = resolve(&relay_url).await.map_err(SessionError::Network)?;
 
     let session_id = new_session_id()?;
+    let auth_secret = new_auth_secret()?;
     let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
         .await
         .map_err(SessionError::Network)?;
@@ -274,11 +297,13 @@ pub async fn send_by_code(
         id_fingerprint: identity.id_fingerprint(),
         session_id,
         relay_addr: relay_url,
+        auth_secret: *auth_secret,
     };
     handshake.finish(&info).await?;
+    drop(info);
     emit(&events, TransferEvent::PeerAuthenticated);
 
-    serve_one_transfer(&server, magic, source, &events).await
+    serve_one_transfer(&server, magic, &auth_secret, source, &events).await
 }
 
 /// Dev/LAN mode: listen on `listen` and send `source` to the first receiver that connects.
@@ -321,14 +346,22 @@ pub async fn send_direct(
     outcome
 }
 
-/// Accept one receiver on `server` and send `source` over it.
+/// Accept one receiver on `server` and, once it proves `auth_secret`, send `source` over it. The
+/// first receiver that fails the proof ends the send: nothing is written to it.
 async fn serve_one_transfer(
     server: &Server,
     magic: Arc<MagicSocket>,
+    auth_secret: &[u8; 32],
     source: &Source,
     events: &UnboundedSender<TransferEvent>,
 ) -> Result<SendOutcome> {
     let connection = accept_receiver(server, RECEIVER_WAIT).await?;
+    if !receiver_auth::verify(&connection, auth_secret).await {
+        connection.close_with(AUTH_FAILED, AUTH_FAILED_REASON);
+        let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
+        return Err(SessionError::ReceiverNotAuthenticated);
+    }
+    emit(events, TransferEvent::ReceiverAuthenticated);
     emit(events, TransferEvent::Connected);
     let watcher = spawn_path_watcher(magic, events.clone());
     let (tx, rx) = connection
@@ -451,7 +484,14 @@ async fn accept_receiver(server: &Server, wait: Duration) -> Result<Connection> 
 
 /// Find the sender behind a `kp_…` key. Does not contact the sender.
 pub async fn locate_by_key(key: &str, config: &Config) -> Result<ConnectInfo> {
-    let ticket = Ticket::decode(key).context("invalid key")?;
+    let ticket = Ticket::decode(key).map_err(|e| {
+        // The old-key copy already says what to do; other decode errors need the context.
+        if e.to_string() == OLD_TICKET_MSG {
+            SessionError::Other(e)
+        } else {
+            SessionError::Other(e.context("invalid key"))
+        }
+    })?;
     let discovery_addr = resolve(&config.discovery_url().map_err(usage)?)
         .await
         .map_err(SessionError::Network)?;
@@ -470,6 +510,7 @@ pub async fn locate_by_key(key: &str, config: &Config) -> Result<ConnectInfo> {
             id_fingerprint: ticket.id_fingerprint,
             session_id: ticket.session_id,
             relay_addr: record.record.relay_addr,
+            auth_secret: ticket.auth_secret,
         }),
         DiscoveryResponse::NotFound => Err(SessionError::NotFound),
         other => Err(SessionError::Other(anyhow::anyhow!(
@@ -521,12 +562,25 @@ pub async fn receive(
         .map_err(SessionError::Network)?;
     let connection = connect_on(magic.clone(), SYNTHETIC_PEER_ADDR, info.id_fingerprint)
         .await
-        .context("connecting to the sender (identity mismatch or sender offline)")
-        .map_err(SessionError::Network)?;
+        .map_err(|e| {
+            if keyp_transport::is_timeout(&e) {
+                SessionError::Explained(HANDSHAKE_TIMEOUT_MSG.to_string())
+            } else {
+                SessionError::Network(
+                    e.context("connecting to the sender (identity mismatch or sender offline)"),
+                )
+            }
+        })?;
     emit(&events, TransferEvent::Connected);
 
     let watcher = spawn_path_watcher(magic, events.clone());
-    let (tx, rx) = connection.open_bi().await.map_err(SessionError::Network)?;
+    receiver_auth::prove(&connection, &info.auth_secret)
+        .await
+        .map_err(|e| rejected_or(&connection, SessionError::Network(e)))?;
+    let (tx, rx) = connection
+        .open_bi()
+        .await
+        .map_err(|e| rejected_or(&connection, SessionError::Network(e)))?;
     let mut streams = Streams::new(&connection, tx, rx);
     let started = AtomicBool::new(false);
     let result = receive_files(
@@ -557,7 +611,18 @@ pub async fn receive(
         }
     }
     await_sender_close(&connection, &mut streams.tx, &result).await;
-    peer_cancel(&connection, result, &started, false).await
+    peer_cancel(&connection, result, &started, false)
+        .await
+        .map_err(|e| rejected_or(&connection, e))
+}
+
+/// The sender closing with [`AUTH_FAILED`] explains whatever broke the receive.
+fn rejected_or(connection: &Connection, error: SessionError) -> SessionError {
+    if connection.closed_by_peer_with(AUTH_FAILED) {
+        SessionError::Explained(REJECTED_MSG.to_string())
+    } else {
+        error
+    }
 }
 
 /// Dev/LAN mode: connect straight to a sender at `addr` and receive into `out`. The sender's
@@ -666,6 +731,13 @@ fn new_session_id() -> Result<[u8; 16]> {
     Ok(session_id)
 }
 
+fn new_auth_secret() -> Result<Zeroizing<[u8; 32]>> {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *secret)
+        .map_err(|e| SessionError::Other(anyhow::anyhow!("generating an auth secret: {e}")))?;
+    Ok(secret)
+}
+
 /// One discovery request/response over a fresh QUIC connection (TOFU — discovery is untrusted).
 async fn discovery_request(
     addr: SocketAddr,
@@ -721,6 +793,28 @@ mod tests {
             Err(SessionError::Network(e)) => assert!(e.to_string().contains("no receiver")),
             _ => panic!("expected a network error"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_old_key_is_reported_standalone() {
+        // postcard of a v1 ticket: version varint, fingerprint, session id, no content hash.
+        let mut bytes = vec![1u8];
+        bytes.extend([3u8; 32]);
+        bytes.extend([9u8; 16]);
+        bytes.push(0);
+        let key = format!(
+            "kp_{}",
+            data_encoding::BASE32_NOPAD
+                .encode(&bytes)
+                .to_ascii_lowercase()
+        );
+        let err = locate_by_key(&key, &Config::default()).await.unwrap_err();
+        assert_eq!(err.to_string(), OLD_TICKET_MSG);
+
+        let err = locate_by_key("kp_!!", &Config::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("invalid key: "), "{err}");
     }
 
     fn io() -> CoreError {

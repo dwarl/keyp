@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "keyp"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2517,11 +2517,12 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
 name = "keyp-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2532,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-discovery-server"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -2546,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-gui"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -2570,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-identity"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2580,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-magicsock"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2593,14 +2594,14 @@ dependencies = [
 
 [[package]]
 name = "keyp-observability"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "keyp-pake"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2612,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-relay-server"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -2624,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-transport"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2637,13 +2638,14 @@ dependencies = [
 
 [[package]]
 name = "keyp-wire"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "data-encoding",
  "postcard",
  "serde",
  "serde-big-array",
+ "zeroize",
 ]
 
 [[package]]

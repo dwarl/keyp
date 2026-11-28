@@ -35,7 +35,7 @@ pub enum CoreError {
     #[error("the peer reported an error: {0}")]
     PeerReported(String),
     /// The peer announced an incompatible protocol version.
-    #[error("incompatible protocol version {0}")]
+    #[error("{}", incompatible_version_message(*.0))]
     IncompatibleVersion(u16),
     /// The destination file already exists; we refuse to overwrite it.
     #[error("destination file already exists: {0}")]
@@ -100,7 +100,8 @@ where
     match read_message(recv).await? {
         ControlMessage::Hello { protocol_version } if is_compatible(protocol_version) => {}
         ControlMessage::Hello { protocol_version } => {
-            let message = format!("incompatible protocol version {protocol_version}");
+            // Neutral copy: the peer may be the newer side.
+            let message = incompatible_peer_message(protocol_version);
             let _ = write_message(send, &ControlMessage::Error { message }).await;
             return Err(CoreError::IncompatibleVersion(protocol_version));
         }
@@ -495,6 +496,23 @@ async fn write_message<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// User-facing copy for a protocol mismatch, worded by which side is older.
+fn incompatible_version_message(peer: u16) -> String {
+    if peer < PROTOCOL_VERSION {
+        format!("the other side runs an older keyp (protocol {peer}); both sides need keyp 0.4 or newer")
+    } else {
+        format!("the other side runs a newer keyp (protocol {peer}); update this side to keyp 0.4 or newer")
+    }
+}
+
+/// What the sender tells a peer whose protocol version it cannot speak.
+fn incompatible_peer_message(peer: u16) -> String {
+    format!(
+        "incompatible keyp versions (protocol {peer} vs {PROTOCOL_VERSION}); \
+         both sides need keyp 0.4 or newer"
+    )
+}
+
 /// Read a length-prefixed control message, refusing an implausibly large length before allocating.
 async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> CoreResult<ControlMessage> {
     let mut len = [0u8; 4];
@@ -513,6 +531,35 @@ async fn read_message<R: AsyncRead + Unpin>(r: &mut R) -> CoreResult<ControlMess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incompatible_version_uses_old_peer_copy() {
+        let msg = CoreError::IncompatibleVersion(2).to_string();
+        assert!(msg.contains("both sides need keyp 0.4 or newer"), "{msg}");
+        assert!(msg.contains("protocol 2"), "{msg}");
+    }
+
+    #[test]
+    fn incompatible_version_names_the_newer_side() {
+        let newer = CoreError::IncompatibleVersion(PROTOCOL_VERSION + 1).to_string();
+        assert!(newer.contains("newer keyp"), "{newer}");
+        assert!(newer.contains("update this side"), "{newer}");
+        let older = CoreError::IncompatibleVersion(PROTOCOL_VERSION - 1).to_string();
+        assert!(older.contains("older keyp"), "{older}");
+    }
+
+    #[test]
+    fn incompatible_peer_message_is_neutral() {
+        let msg = incompatible_peer_message(2);
+        assert_eq!(
+            msg,
+            format!(
+                "incompatible keyp versions (protocol 2 vs {PROTOCOL_VERSION}); \
+                 both sides need keyp 0.4 or newer"
+            )
+        );
+        assert!(!msg.contains("older"));
+    }
 
     async fn send_path<S, R>(
         send: &mut S,

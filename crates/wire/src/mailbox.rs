@@ -59,12 +59,31 @@ pub fn split_body(body: &[u8]) -> Result<(u8, &[u8])> {
 ///
 /// Unlike `discovery::Record` this carries no `issued_at`/`expires_at`: freshness is guaranteed by
 /// the live PAKE handshake (the cell is single-use and TTL-evicted), so no timestamp is needed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectInfo {
     pub id_fingerprint: [u8; 32],
     pub session_id: [u8; 16],
     /// `host:port` of the relay the sender is reachable through.
     pub relay_addr: String,
+    /// Per-send secret the receiver must prove to the sender. Never logged.
+    pub auth_secret: [u8; 32],
+}
+
+impl std::fmt::Debug for ConnectInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectInfo")
+            .field("id_fingerprint", &self.id_fingerprint)
+            .field("session_id", &self.session_id)
+            .field("relay_addr", &self.relay_addr)
+            .field("auth_secret", &format_args!("<redacted>"))
+            .finish()
+    }
+}
+
+impl Drop for ConnectInfo {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.auth_secret);
+    }
 }
 
 /// Encode `ConnectInfo` to the canonical bytes that get sealed under the PAKE key.
@@ -149,7 +168,22 @@ mod tests {
             id_fingerprint: [9u8; 32],
             session_id: [3u8; 16],
             relay_addr: "relay.example.com:7824".to_string(),
+            auth_secret: [5u8; 32],
         }
+    }
+
+    #[test]
+    fn connect_info_round_trips_with_secret() {
+        let info = connect_info();
+        let back = decode_connect_info(&encode_connect_info(&info).unwrap()).unwrap();
+        assert_eq!(back.auth_secret, [5u8; 32]);
+    }
+
+    #[test]
+    fn debug_redacts_auth_secret() {
+        let out = format!("{:?}", connect_info());
+        assert!(out.contains("<redacted>"));
+        assert!(!out.contains("[5, 5"));
     }
 
     #[test]
