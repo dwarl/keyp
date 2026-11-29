@@ -56,7 +56,7 @@ async fn file_transfers_by_key_through_relay_and_discovery() {
     let sender = Identity::generate().unwrap();
     let pin = sender.id_fingerprint();
     let session_id = [123u8; 16];
-    let magic_a = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
+    let magic_a = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A, &[9u8; 32])
         .await
         .unwrap();
     let server = Server::bind_on(magic_a, &sender).unwrap();
@@ -107,9 +107,10 @@ async fn file_transfers_by_key_through_relay_and_discovery() {
             other => panic!("resolve failed: {other:?}"),
         };
         let resolved_relay: SocketAddr = resolved.record.relay_addr.parse().unwrap();
-        let magic_b = MagicSocket::connect_via_relay(resolved_relay, session_id, Role::B)
-            .await
-            .unwrap();
+        let magic_b =
+            MagicSocket::connect_via_relay(resolved_relay, session_id, Role::B, &[9u8; 32])
+                .await
+                .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         let conn = connect_on(magic_b, SYNTHETIC_PEER_ADDR, pin).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();

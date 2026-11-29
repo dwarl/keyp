@@ -4,21 +4,23 @@
 //! page over a [`Channel`]; an incoming offer waits for the page's [`answer`]. Identity, config
 //! and trust store are the same files the `keyp` CLI uses.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use keyp_cli::config::{Config, ShareIdentity, TrustMode};
+use keyp_cli::config::{validate_endpoint, Config, ShareIdentity, TrustMode};
 use keyp_cli::contact;
 use keyp_cli::display_safe;
-use keyp_cli::session::{self, SessionError, TransferEvent};
+use keyp_cli::session::{self, PathKind, SessionError, TransferEvent};
 use keyp_cli::trust::{self, Gate, TrustStore};
 use keyp_core::{prepare_with_progress, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 use tokio::sync::{mpsc, oneshot};
 
 /// How long an incoming offer waits for the user, matching the CLI prompt.
@@ -71,9 +73,11 @@ enum UiEvent {
         sender_fingerprint: String,
         /// The sender's contact name, if it has one.
         sender_name: Option<String>,
+        /// Names this sender for [`save_contact_from_transfer`].
+        transfer_id: u64,
     },
     Path {
-        direct: bool,
+        kind: &'static str,
     },
     Progress {
         done: u64,
@@ -91,6 +95,8 @@ enum UiEvent {
     Recipient {
         fingerprint: Option<String>,
         name: Option<String>,
+        /// With a fingerprint: names it for [`save_contact_from_transfer`].
+        transfer_id: Option<u64>,
     },
     /// Receiving: we agreed to share, but the sender no longer waited.
     ShareNotDelivered,
@@ -172,6 +178,35 @@ struct Transfer {
     prompt: Arc<Prompt>,
     /// The post-transfer "share your identity?" question.
     share_prompt: Arc<Prompt>,
+    /// Who the transfers of this app run were with.
+    peers: Arc<Peers>,
+}
+
+/// Peer fingerprints learned in transfers, by transfer id, so a contact is saved from what Rust
+/// verified rather than from a fingerprint the page passes back. Kept for the app run.
+#[derive(Default)]
+struct Peers(Mutex<HashMap<u64, [u8; 32]>>);
+
+impl Peers {
+    fn remember(&self, fingerprint: [u8; 32]) -> u64 {
+        let id = new_id();
+        self.0.lock().unwrap().insert(id, fingerprint);
+        id
+    }
+
+    fn get(&self, id: u64) -> Option<[u8; 32]> {
+        self.0.lock().unwrap().get(&id).copied()
+    }
+}
+
+/// An opaque random id for something Rust holds, small enough to survive a JS number.
+fn new_id() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    // SipHash under a fresh random key: unpredictable without an RNG dependency.
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        & ((1 << 53) - 1)
 }
 
 /// An offer shown to the user. The session blocks on it, so a cancel has to end the wait itself:
@@ -264,21 +299,53 @@ struct Sent {
     bytes: u64,
 }
 
-/// Hash `paths` and send them to whoever enters the code this hands out.
+/// Hash the selection and send it to whoever enters the code this hands out. What was delivered
+/// leaves the selection.
 #[tauri::command]
 async fn send(
-    paths: Vec<PathBuf>,
     events: Channel<UiEvent>,
     transfer: State<'_, Transfer>,
+    held: State<'_, Held>,
 ) -> Result<Sent> {
-    send_by_code(paths, &events, &transfer).await
+    send_selection(&held, &events, &transfer).await
 }
 
+async fn send_selection(
+    held: &Held,
+    events: &Channel<UiEvent>,
+    transfer: &Transfer,
+) -> Result<Sent> {
+    let (ids, paths) = {
+        let selection = held.selection.lock().unwrap();
+        (selection.ids(), selection.paths())
+    };
+    if paths.is_empty() {
+        return Err(Failure::new("usage", "Add files or folders to send."));
+    }
+    // Set by this send only, so a refused or busy send never counts another one's delivery.
+    let delivered = AtomicBool::new(false);
+    let result = send_by_code(paths, events, transfer, &delivered).await;
+    if sent_off(&result, delivered.load(Ordering::SeqCst)) {
+        held.selection.lock().unwrap().remove_all(&ids);
+    }
+    result
+}
+
+/// The files reached the receiver, even if the send then ended otherwise (the user dismissed
+/// the wait for the receiver's identity answer).
+fn sent_off(result: &Result<Sent>, delivered: bool) -> bool {
+    result.is_ok() || delivered
+}
+
+/// Send `paths`; `delivered` is set once the receiver has them all.
 async fn send_by_code(
     paths: Vec<PathBuf>,
     events: &Channel<UiEvent>,
     transfer: &Transfer,
+    delivered: &AtomicBool,
 ) -> Result<Sent> {
+    // The session refuses it too, but only after hashing.
+    refuse_protected(&paths, &keyp_cli::paths::config_dir()?)?;
     transfer
         .run(async {
             let mut last: Option<Instant> = None;
@@ -298,7 +365,8 @@ async fn send_by_code(
             });
             let config = load_config()?;
             let (tx, rx) = mpsc::unbounded_channel();
-            match forward(session::send_by_code(&source, &config, tx), rx, events).await? {
+            let session = session::send_by_code(&source, &config, tx);
+            match forward(session, rx, events, &transfer.peers, Some(delivered)).await? {
                 SendOutcome::Completed => Ok(Sent { files, bytes }),
                 SendOutcome::Declined => {
                     Err(Failure::new("declined", "The receiver declined the files."))
@@ -324,11 +392,14 @@ struct Received {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReceivedItem {
-    /// Where it is on disk, for `reveal`.
-    path: String,
+    /// For `reveal`.
+    id: u64,
     /// For display only.
     name: String,
     is_dir: bool,
+    /// Stays in Rust: `reveal` looks it up by `id`.
+    #[serde(skip)]
+    path: PathBuf,
 }
 
 fn received_items(paths: &[PathBuf]) -> Vec<ReceivedItem> {
@@ -336,23 +407,29 @@ fn received_items(paths: &[PathBuf]) -> Vec<ReceivedItem> {
         .iter()
         .take(LISTED)
         .map(|p| ReceivedItem {
-            path: p.display().to_string(),
+            id: new_id(),
             name: display_safe(&p.file_name().unwrap_or_default().to_string_lossy()),
             is_dir: p.is_dir(),
+            path: p.clone(),
         })
         .collect()
 }
 
 /// Find the sender behind a code or `kp_` key, vet it against the trust store, then receive
-/// into `out_dir` once the page accepts the offer.
+/// once the page accepts the offer: into the folder picked with [`pick_out_dir`], else the
+/// default download folder.
 #[tauri::command]
 async fn receive(
     input: String,
-    out_dir: PathBuf,
     events: Channel<UiEvent>,
     transfer: State<'_, Transfer>,
+    held: State<'_, Held>,
 ) -> Result<Received> {
-    receive_into(&input, &out_dir, &events, &transfer).await
+    let out_dir = held.out_dir.lock().unwrap().clone();
+    let out_dir = out_dir.unwrap_or_else(download_dir);
+    let received = receive_into(&input, &out_dir, &events, &transfer).await?;
+    held.remember_received(&received.items);
+    Ok(received)
 }
 
 async fn receive_into(
@@ -366,6 +443,7 @@ async fn receive_into(
         .map_err(|e| Failure::new("usage", format!("Cannot use that folder: {e}")))?;
     let prompt = transfer.prompt.clone();
     let share_prompt = transfer.share_prompt.clone();
+    let peers = &transfer.peers;
     let staged = Arc::new(Mutex::new(None::<PathBuf>));
     let accepted_into = staged.clone();
     let result = transfer
@@ -381,6 +459,7 @@ async fn receive_into(
             let dir = keyp_cli::paths::config_dir()?;
             let store = TrustStore::load(&dir)?;
             let fingerprint = info.id_fingerprint;
+            let transfer_id = peers.remember(fingerprint);
             let sender_fingerprint = trust::hex(&fingerprint);
             let sender_name = store
                 .get(&fingerprint)
@@ -417,6 +496,7 @@ async fn receive_into(
                         new_sender,
                         sender_fingerprint: sender_fingerprint.clone(),
                         sender_name: sender_name.clone(),
+                        transfer_id,
                     });
                 };
                 let accepted = prompt.ask(show, PROMPT_WAIT);
@@ -447,7 +527,7 @@ async fn receive_into(
                 })
             };
             let session = session::receive(&info, out_dir, decide, share, |_| {}, tx);
-            match forward(session, rx, events).await? {
+            match forward(session, rx, events, peers, None).await? {
                 ReceiveResult::Rejected => Err(Failure::new("declined", "Declined.")),
                 ReceiveResult::Completed { offer, paths } => Ok(Received {
                     files: offer.files.len(),
@@ -513,28 +593,37 @@ fn remember_sender(dir: &Path, fingerprint: [u8; 32]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Run `session`, passing its events on to the page; progress is throttled.
+/// Run `session`, passing its events on to the page; progress is throttled. A send's
+/// `delivered` is set when the files have arrived.
 async fn forward<T>(
     session: impl Future<Output = std::result::Result<T, SessionError>>,
     mut events: mpsc::UnboundedReceiver<TransferEvent>,
     ui: &Channel<UiEvent>,
+    peers: &Peers,
+    delivered: Option<&AtomicBool>,
 ) -> Result<T> {
     let mut progress = Throttle::default();
     tokio::pin!(session);
     let result = loop {
         tokio::select! {
             result = &mut session => break result,
-            Some(event) = events.recv() => pass_on(event, ui, &mut progress),
+            Some(event) = events.recv() => pass_on(event, ui, &mut progress, peers, delivered),
         }
     };
     while let Ok(event) = events.try_recv() {
-        pass_on(event, ui, &mut progress);
+        pass_on(event, ui, &mut progress, peers, delivered);
     }
     progress.flush(ui);
     Ok(result?)
 }
 
-fn pass_on(event: TransferEvent, ui: &Channel<UiEvent>, progress: &mut Throttle) {
+fn pass_on(
+    event: TransferEvent,
+    ui: &Channel<UiEvent>,
+    progress: &mut Throttle,
+    peers: &Peers,
+    delivered: Option<&AtomicBool>,
+) {
     let event = match event {
         TransferEvent::Progress(done) => return progress.offer(done, ui),
         TransferEvent::Code(code) => UiEvent::Code { code },
@@ -542,9 +631,20 @@ fn pass_on(event: TransferEvent, ui: &Channel<UiEvent>, progress: &mut Throttle)
         TransferEvent::PeerAuthenticated => UiEvent::PeerAuthenticated,
         TransferEvent::ReceiverAuthenticated => UiEvent::ReceiverAuthenticated,
         TransferEvent::Connected => UiEvent::Connected,
-        TransferEvent::Path { direct } => UiEvent::Path { direct },
-        TransferEvent::Delivered => UiEvent::Delivered,
-        TransferEvent::Recipient(fp) => recipient_event(fp),
+        TransferEvent::Path { kind } => UiEvent::Path {
+            kind: match kind {
+                PathKind::DirectLan => "lan",
+                PathKind::DirectInternet => "internet",
+                PathKind::Relay => "relay",
+            },
+        },
+        TransferEvent::Delivered => {
+            if let Some(delivered) = delivered {
+                delivered.store(true, Ordering::SeqCst);
+            }
+            UiEvent::Delivered
+        }
+        TransferEvent::Recipient(fp) => recipient_event(fp, peers),
         TransferEvent::IdentityNotDelivered => UiEvent::ShareNotDelivered,
         TransferEvent::IdentityShared => UiEvent::ShareDelivered,
         // The app neither sends by key nor uses direct mode.
@@ -555,7 +655,7 @@ fn pass_on(event: TransferEvent, ui: &Channel<UiEvent>, progress: &mut Throttle)
     let _ = ui.send(event);
 }
 
-fn recipient_event(fp: Option<[u8; 32]>) -> UiEvent {
+fn recipient_event(fp: Option<[u8; 32]>, peers: &Peers) -> UiEvent {
     let name = fp.and_then(|fp| {
         let dir = keyp_cli::paths::config_dir().ok()?;
         let store = TrustStore::load(&dir).ok()?;
@@ -565,6 +665,7 @@ fn recipient_event(fp: Option<[u8; 32]>) -> UiEvent {
     UiEvent::Recipient {
         fingerprint: fp.map(|fp| trust::hex(&fp)),
         name,
+        transfer_id: fp.map(|fp| peers.remember(fp)),
     }
 }
 
@@ -592,46 +693,255 @@ impl Throttle {
     }
 }
 
-// ---- what was dropped -------------------------------------------------------------------------
+// ---- paths the page names by id --------------------------------------------------------------
 
-#[derive(Serialize)]
+/// Every path the app works with. Each is chosen in a Rust dialog or dropped on the window and
+/// stays here; the page only gets display data and opaque ids, so script in the webview cannot
+/// make the app read or write a path of its choosing.
+#[derive(Default)]
+struct Held {
+    /// What `send` sends.
+    selection: Mutex<Selection>,
+    /// Where `receive` saves; the default download folder when unset.
+    out_dir: Mutex<Option<PathBuf>>,
+    export_to: Mutex<Option<PathBuf>>,
+    import_from: Mutex<Option<PathBuf>>,
+    /// Finished-transfer items, for `reveal`.
+    received: Mutex<HashMap<u64, PathBuf>>,
+}
+
+impl Held {
+    fn remember_received(&self, items: &[ReceivedItem]) {
+        let mut received = self.received.lock().unwrap();
+        received.extend(items.iter().map(|i| (i.id, i.path.clone())));
+    }
+
+    fn received_path(&self, id: u64) -> Result<PathBuf> {
+        let received = self.received.lock().unwrap();
+        received
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Failure::new("usage", "That item is no longer known."))
+    }
+
+    fn picked(slot: &Mutex<Option<PathBuf>>, what: &str) -> Result<PathBuf> {
+        let picked = slot.lock().unwrap().clone();
+        picked.ok_or_else(|| Failure::new("usage", format!("Choose the {what} first.")))
+    }
+}
+
+/// A send source as the page sees it.
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Item {
-    path: String,
+    id: u64,
     name: String,
     is_dir: bool,
     files: u64,
     bytes: u64,
 }
 
-/// Name, size and file count of dropped or picked paths, without hashing them. Anything that is
-/// neither a regular file nor a directory is left out, as `send` would skip it.
+#[derive(Debug)]
+struct Picked {
+    item: Item,
+    path: PathBuf,
+}
+
+/// The pending send: what the pickers and drops added, in order.
+#[derive(Default)]
+struct Selection(Vec<Picked>);
+
+impl Selection {
+    fn items(&self) -> Vec<Item> {
+        self.0.iter().map(|p| p.item.clone()).collect()
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        self.0.iter().map(|p| p.item.id).collect()
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        self.0.iter().map(|p| p.path.clone()).collect()
+    }
+
+    /// Add what is not selected yet.
+    fn add(&mut self, picked: Vec<Picked>) {
+        for mut p in picked {
+            if self.0.iter().any(|q| q.path == p.path) {
+                continue;
+            }
+            while self.0.iter().any(|q| q.item.id == p.item.id) {
+                p.item.id = new_id();
+            }
+            self.0.push(p);
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.0.retain(|p| p.item.id != id);
+    }
+
+    fn remove_all(&mut self, ids: &[u64]) {
+        self.0.retain(|p| !ids.contains(&p.item.id));
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+fn refuse_protected(paths: &[PathBuf], config_dir: &Path) -> Result<()> {
+    if paths
+        .iter()
+        .any(|p| keyp_cli::paths::is_protected_source(p, config_dir))
+    {
+        return Err(SessionError::Explained(session::CONFIG_REFUSED_MSG.into()).into());
+    }
+    Ok(())
+}
+
+/// Check and measure `paths` for the selection, without hashing them. All or nothing: one that
+/// is, holds or lies in keyp's config folder refuses the lot. Anything that is neither a regular
+/// file nor a directory is left out, as `send` would skip it.
+fn collect(paths: Vec<PathBuf>, config_dir: &Path) -> Result<Vec<Picked>> {
+    refuse_protected(&paths, config_dir)?;
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| {
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            let (files, bytes) = if meta.is_file() {
+                (1, meta.len())
+            } else if meta.is_dir() {
+                tally(&path)
+            } else {
+                return None;
+            };
+            let item = Item {
+                id: new_id(),
+                name: display_safe(&path.file_name()?.to_string_lossy()),
+                is_dir: meta.is_dir(),
+                files,
+                bytes,
+            };
+            Some(Picked { item, path })
+        })
+        .collect())
+}
+
+/// Collect `paths` off the async workers (a folder is walked) and add them to the selection.
+async fn add_to_selection(app: &AppHandle, paths: Vec<PathBuf>) -> Result<Vec<Item>> {
+    let picked = blocking(move || collect(paths, &keyp_cli::paths::config_dir()?)).await??;
+    let held = app.state::<Held>();
+    let mut selection = held.selection.lock().unwrap();
+    selection.add(picked);
+    Ok(selection.items())
+}
+
+/// Dropped on the window: added like picked paths, and the page is told by event. Ignored while
+/// a transfer runs, as the page ignores it then.
+fn on_drop(app: &AppHandle, paths: Vec<PathBuf>) {
+    if app.state::<Transfer>().is_running() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = match add_to_selection(&app, paths).await {
+            Ok(items) => app.emit("selection-changed", items),
+            Err(e) => app.emit("selection-refused", e.message),
+        };
+    });
+}
+
+/// Run blocking work (a dialog, a folder walk) off the async workers.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| Failure::new("other", e.to_string()))
+}
+
+fn dialog(window: &WebviewWindow) -> FileDialogBuilder<tauri::Wry> {
+    window.dialog().file().set_parent(window)
+}
+
+fn into_paths(chosen: Option<Vec<FilePath>>) -> Vec<PathBuf> {
+    chosen
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .collect()
+}
+
+/// Remember a single picked path in `slot`; the page gets its name.
+/// A cancelled (or unusable) pick clears the slot so a stale path is never reused.
+fn hold(slot: &Mutex<Option<PathBuf>>, chosen: Option<FilePath>) -> Option<String> {
+    hold_path(slot, chosen.and_then(|c| c.into_path().ok()))
+}
+
+fn hold_path(slot: &Mutex<Option<PathBuf>>, path: Option<PathBuf>) -> Option<String> {
+    let name = path.as_deref().map(display_name);
+    *slot.lock().unwrap() = path;
+    name
+}
+
+fn display_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    display_safe(&name.to_string_lossy())
+}
+
+/// Pick files (or one folder) to add to the selection; returns the whole selection.
 #[tauri::command]
-async fn inspect(paths: Vec<PathBuf>) -> Vec<Item> {
-    tauri::async_runtime::spawn_blocking(move || {
-        paths
-            .into_iter()
-            .filter_map(|path| {
-                let meta = std::fs::symlink_metadata(&path).ok()?;
-                let (files, bytes) = if meta.is_file() {
-                    (1, meta.len())
-                } else if meta.is_dir() {
-                    tally(&path)
-                } else {
-                    return None;
-                };
-                Some(Item {
-                    name: display_safe(&path.file_name()?.to_string_lossy()),
-                    path: path.to_string_lossy().into_owned(),
-                    is_dir: meta.is_dir(),
-                    files,
-                    bytes,
-                })
-            })
-            .collect()
+async fn pick_send(directory: bool, app: AppHandle, window: WebviewWindow) -> Result<Vec<Item>> {
+    let chosen = blocking(move || {
+        let dialog = dialog(&window);
+        if directory {
+            dialog.blocking_pick_folder().map(|p| vec![p])
+        } else {
+            dialog.blocking_pick_files()
+        }
     })
-    .await
-    .unwrap_or_default()
+    .await?;
+    add_to_selection(&app, into_paths(chosen)).await
+}
+
+#[tauri::command]
+fn selection_remove(id: u64, held: State<'_, Held>) -> Vec<Item> {
+    let mut selection = held.selection.lock().unwrap();
+    selection.remove(id);
+    selection.items()
+}
+
+#[tauri::command]
+fn selection_clear(held: State<'_, Held>) {
+    held.selection.lock().unwrap().clear();
+}
+
+/// Pick the folder `receive` saves into; returns its name.
+#[tauri::command]
+async fn pick_out_dir(window: WebviewWindow, held: State<'_, Held>) -> Result<Option<String>> {
+    let start = held.out_dir.lock().unwrap().clone();
+    let start = start.unwrap_or_else(download_dir);
+    let chosen =
+        blocking(move || dialog(&window).set_directory(start).blocking_pick_folder()).await?;
+    Ok(hold(&held.out_dir, chosen))
+}
+
+/// Pick where `export_identity` writes; returns the file name.
+#[tauri::command]
+async fn pick_export_path(window: WebviewWindow, held: State<'_, Held>) -> Result<Option<String>> {
+    let chosen = blocking(move || {
+        dialog(&window)
+            .set_file_name("keyp-identity.pem")
+            .blocking_save_file()
+    })
+    .await?;
+    Ok(hold(&held.export_to, chosen))
+}
+
+/// Pick the identity file `import_identity` reads; returns the file name.
+#[tauri::command]
+async fn pick_import_path(window: WebviewWindow, held: State<'_, Held>) -> Result<Option<String>> {
+    let chosen = blocking(move || dialog(&window).blocking_pick_file()).await?;
+    Ok(hold(&held.import_from, chosen))
 }
 
 fn tally(dir: &Path) -> (u64, u64) {
@@ -684,6 +994,21 @@ impl Settings {
         }
     }
 
+    /// Blank means unset; anything else must be `host:port`.
+    fn check_endpoints(&self) -> Result<()> {
+        for (label, value) in [
+            ("Relay", &self.relay_url),
+            ("Discovery", &self.discovery_url),
+        ] {
+            let value = value.trim();
+            if !value.is_empty() {
+                validate_endpoint(value)
+                    .map_err(|e| Failure::new("usage", format!("{label}: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
     fn to_config(&self) -> Config {
         let non_empty = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         Config {
@@ -726,6 +1051,7 @@ fn get_settings() -> Result<SettingsView> {
 
 #[tauri::command]
 fn save_settings(settings: Settings) -> Result<()> {
+    settings.check_endpoints()?;
     let config = settings.to_config();
     let file = ConfigFile {
         relay_url: config.relay_url.as_deref(),
@@ -774,15 +1100,38 @@ fn list_contacts() -> Result<Vec<ContactView>> {
     Ok(contact_views(&load_store()?.1))
 }
 
-/// Name a sender; the only way the app writes a contact on the sending side.
+/// Add or rename a contact by a fingerprint the user typed or picked from the list.
 #[tauri::command]
 fn save_contact(name: String, fingerprint: String) -> Result<()> {
+    let fp = trust::parse_fingerprint(&fingerprint)
+        .map_err(|e| Failure::new("usage", format!("{e:#}")))?;
+    add_contact(&name, fp)
+}
+
+/// Name the peer of a transfer: the sender of a receive, or a recipient that shared its
+/// identity. The fingerprint is the one Rust holds for `transfer_id`.
+#[tauri::command]
+fn save_contact_from_transfer(
+    transfer_id: u64,
+    name: String,
+    transfer: State<'_, Transfer>,
+) -> Result<()> {
+    save_from_transfer(&transfer, transfer_id, &name)
+}
+
+fn save_from_transfer(transfer: &Transfer, transfer_id: u64, name: &str) -> Result<()> {
+    let fp = transfer
+        .peers
+        .get(transfer_id)
+        .ok_or_else(|| Failure::new("usage", "That transfer is no longer known."))?;
+    add_contact(name, fp)
+}
+
+fn add_contact(name: &str, fp: [u8; 32]) -> Result<()> {
     let name = name.trim();
     if name.is_empty() {
         return Err(Failure::new("usage", "Enter a name."));
     }
-    let fp = trust::parse_fingerprint(&fingerprint)
-        .map_err(|e| Failure::new("usage", format!("{e:#}")))?;
     let (dir, mut store) = load_store()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -805,8 +1154,10 @@ fn remove_contact(key: String) -> Result<()> {
     Ok(())
 }
 
+/// Write the identity to the path picked with [`pick_export_path`].
 #[tauri::command]
-fn export_identity(path: PathBuf) -> Result<()> {
+fn export_identity(held: State<'_, Held>) -> Result<()> {
+    let path = Held::picked(&held.export_to, "export file")?;
     keyp_cli::identity_store::export_to(&path)?;
     Ok(())
 }
@@ -820,12 +1171,14 @@ struct ImportView {
     backup: Option<String>,
 }
 
+/// Import the identity file picked with [`pick_import_path`].
 #[tauri::command]
 fn import_identity(
-    path: PathBuf,
     force: bool,
     transfer: State<'_, Transfer>,
+    held: State<'_, Held>,
 ) -> Result<ImportView> {
+    let path = Held::picked(&held.import_from, "identity file")?;
     import_identity_checked(&path, force, &transfer)
 }
 
@@ -877,9 +1230,10 @@ async fn check_connection(settings: Settings) -> Vec<CheckView> {
         .collect()
 }
 
-/// Show a received file or folder in the file manager.
+/// Show a received file or folder, by its [`ReceivedItem`] id, in the file manager.
 #[tauri::command]
-fn reveal(path: PathBuf) -> Result<()> {
+fn reveal(id: u64, held: State<'_, Held>) -> Result<()> {
+    let path = held.received_path(id)?;
     tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| Failure::new("other", e.to_string()))
 }
 
@@ -901,18 +1255,30 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Transfer::default())
+        .manage(Held::default())
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                on_drop(window.app_handle(), paths.clone());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             send,
             receive,
             answer,
             answer_share,
             cancel,
+            pick_send,
+            selection_remove,
+            selection_clear,
+            pick_out_dir,
+            pick_export_path,
+            pick_import_path,
             list_contacts,
             save_contact,
+            save_contact_from_transfer,
             remove_contact,
             export_identity,
             import_identity,
-            inspect,
             get_settings,
             save_settings,
             check_connection,
@@ -1024,6 +1390,200 @@ mod tests {
     }
 
     #[test]
+    fn the_selection_measures_dedups_and_removes_without_showing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let folder = dir.path().join("album");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("a.txt"), b"hello").unwrap();
+        std::fs::write(folder.join("sub/b.bin"), [0u8; 10]).unwrap();
+        let note = dir.path().join("note.md");
+        std::fs::write(&note, b"# note").unwrap();
+
+        let mut selection = Selection::default();
+        let missing = dir.path().join("missing");
+        selection.add(collect(vec![folder.clone(), note.clone(), missing], &config).unwrap());
+        let items = selection.items();
+        let shown: Vec<_> = items
+            .iter()
+            .map(|i| (i.name.as_str(), i.is_dir, i.files, i.bytes))
+            .collect();
+        assert_eq!(shown, [("album", true, 2, 15), ("note.md", false, 1, 6)]);
+        assert_ne!(items[0].id, items[1].id);
+        assert!(
+            items.iter().all(|i| i.id < 1 << 53),
+            "ids survive a JS number"
+        );
+        let json = serde_json::to_string(&items).unwrap();
+        assert!(!json.contains("path") && !json.contains(dir.path().to_str().unwrap()));
+
+        selection.add(collect(vec![note.clone()], &config).unwrap());
+        assert_eq!(
+            selection.items().len(),
+            2,
+            "a path already selected is not added twice"
+        );
+
+        selection.remove(items[0].id);
+        selection.remove(u64::MAX);
+        assert_eq!(selection.paths(), [note]);
+        selection.clear();
+        assert!(selection.items().is_empty());
+    }
+
+    #[test]
+    fn sent_items_leave_the_selection_and_later_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"1").unwrap();
+        std::fs::write(&b, b"2").unwrap();
+        let config = dir.path().join("config");
+        let mut selection = Selection::default();
+        selection.add(collect(vec![a], &config).unwrap());
+        let sent = selection.ids();
+        selection.add(collect(vec![b.clone()], &config).unwrap());
+        selection.remove_all(&sent);
+        assert_eq!(selection.paths(), [b]);
+    }
+
+    #[test]
+    fn the_config_folder_is_refused_when_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("identity.key"), b"secret").unwrap();
+        let note = dir.path().join("note.md");
+        std::fs::write(&note, b"# note").unwrap();
+        for refused in [
+            config.clone(),
+            config.join("identity.key"),
+            dir.path().to_path_buf(),
+        ] {
+            let err = collect(vec![note.clone(), refused], &config).unwrap_err();
+            assert_eq!(err.kind, "explained");
+            assert_eq!(err.message, session::CONFIG_REFUSED_MSG);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_of_the_config_folder_is_refused_before_hashing() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("identity.key"), b"secret").unwrap();
+        std::env::set_var("KEYP_CONFIG_DIR", &config);
+        let (events, seen) = page(|_| {});
+        let held = Held::default();
+        held.selection
+            .lock()
+            .unwrap()
+            .add(vec![picked(config.join("identity.key"))]);
+        let err = send_selection(&held, &events, &Transfer::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, "explained");
+        assert!(first_of(&seen, "hashing").is_none());
+        assert_eq!(held.selection.lock().unwrap().items().len(), 1, "kept");
+    }
+
+    #[test]
+    fn reveal_ids_name_only_received_items() {
+        let held = Held::default();
+        let items = received_items(&[PathBuf::from("/nowhere/a.txt")]);
+        held.remember_received(&items);
+        assert_eq!(
+            held.received_path(items[0].id).unwrap(),
+            Path::new("/nowhere/a.txt")
+        );
+        assert_eq!(
+            held.received_path(items[0].id ^ 1).unwrap_err().kind,
+            "usage"
+        );
+        let json = serde_json::to_string(&items).unwrap();
+        assert!(!json.contains("nowhere") && !json.contains("path"));
+    }
+
+    #[test]
+    fn a_contact_from_a_transfer_uses_the_fingerprint_rust_holds() {
+        let _env = ENV.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("KEYP_CONFIG_DIR", dir.path());
+        let transfer = Transfer::default();
+        let id = transfer.peers.remember([4; 32]);
+        save_from_transfer(&transfer, id, "dora").unwrap();
+        let saved = list_contacts().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].fingerprint, trust::hex(&[4; 32]));
+        assert_eq!(saved[0].name.as_deref(), Some("dora"));
+        let unknown = save_from_transfer(&transfer, id ^ 1, "eve").unwrap_err();
+        assert_eq!(unknown.kind, "usage");
+    }
+
+    #[test]
+    fn save_settings_refuses_a_malformed_endpoint() {
+        let _env = ENV.blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("KEYP_CONFIG_DIR", dir.path());
+        let settings = |relay: &str, discovery: &str| Settings {
+            relay_url: relay.into(),
+            discovery_url: discovery.into(),
+            strict: false,
+            share_identity: ShareIdentity::Ask,
+        };
+        for (relay, discovery, label) in [
+            ("relay", "d:2", "Relay"),
+            ("r:port", "d:2", "Relay"),
+            ("r:1", "d:2/x", "Discovery"),
+            ("r:1", "evil.example:2 extra", "Discovery"),
+        ] {
+            let err = save_settings(settings(relay, discovery)).unwrap_err();
+            assert_eq!(err.kind, "usage");
+            assert!(err.message.starts_with(label), "{}", err.message);
+            assert!(
+                !dir.path().join("config.toml").exists(),
+                "nothing is written"
+            );
+        }
+        save_settings(settings(" quic://r:1 ", "")).unwrap();
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.relay_url.as_deref(), Some("quic://r:1"));
+    }
+
+    #[test]
+    fn only_delivered_files_count_as_sent() {
+        let cancelled: Result<Sent> = Err(Failure::new("cancelled", "Cancelled."));
+        assert!(!sent_off(&cancelled, false));
+        assert!(sent_off(&Ok(Sent { files: 1, bytes: 1 }), false));
+        assert!(sent_off(&cancelled, true), "dismissed after delivery");
+    }
+
+    /// A selected path, bypassing [`collect`]'s checks.
+    fn picked(path: PathBuf) -> Picked {
+        let item = Item {
+            id: new_id(),
+            name: display_name(&path),
+            is_dir: path.is_dir(),
+            files: 1,
+            bytes: 1,
+        };
+        Picked { item, path }
+    }
+
+    #[test]
+    fn cancelled_pick_clears_the_held_slot() {
+        let slot = Mutex::new(None);
+        assert_eq!(
+            hold_path(&slot, Some(PathBuf::from("/tmp/a.key"))).as_deref(),
+            Some("a.key")
+        );
+        assert!(Held::picked(&slot, "file").is_ok());
+        assert_eq!(hold_path(&slot, None), None);
+        let err = Held::picked(&slot, "file").unwrap_err();
+        assert_eq!(err.kind, "usage");
+    }
+
+    #[test]
     fn import_refused_while_busy() {
         let transfer = Transfer::default();
         let _running = transfer.begin().unwrap();
@@ -1076,7 +1636,10 @@ mod tests {
         });
         let transfer = Arc::new(Transfer::default());
         let t = transfer.clone();
-        let task = tokio::spawn(async move { send_by_code(paths, &events, &t).await });
+        let task =
+            tokio::spawn(
+                async move { send_by_code(paths, &events, &t, &AtomicBool::new(false)).await },
+            );
         let code =
             tokio::task::spawn_blocking(move || code_rx.recv_timeout(Duration::from_secs(20)))
                 .await
@@ -1142,10 +1705,8 @@ mod tests {
         assert_eq!(back.discovery_url, None);
     }
 
-    // One test, because the endpoints and config dir are process-wide environment variables.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_window_backend_sends_receives_declines_and_cancels() {
-        let _env = ENV.lock().await;
+    /// Fresh relay and discovery servers, and a config dir in `dir`, all set in the environment.
+    async fn servers(dir: &Path) {
         let relay_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay_socket.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1158,11 +1719,108 @@ mod tests {
         tokio::spawn(async move {
             let _ = keyp_discovery_server::run(discovery).await;
         });
-
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("KEYP_CONFIG_DIR", dir.path().join("config"));
+        std::env::set_var("KEYP_CONFIG_DIR", dir.join("config"));
         std::env::set_var("KEYP_RELAY_URL", relay_addr.to_string());
         std::env::set_var("KEYP_DISCOVERY_URL", discovery_addr.to_string());
+    }
+
+    // Own servers: the main test below already uses up discovery's claims per address.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dismissed_wait_after_delivery_still_counts_as_sent() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        servers(dir.path()).await;
+        let single = dir.path().join("note.md");
+        std::fs::write(&single, b"# note").unwrap();
+
+        let extra = dir.path().join("extra.md");
+        std::fs::write(&extra, b"# extra").unwrap();
+        let config = dir.path().join("config");
+        let held = Arc::new(Held::default());
+        held.selection
+            .lock()
+            .unwrap()
+            .add(collect(vec![single.clone()], &config).unwrap());
+        let selected = || held.selection.lock().unwrap().paths();
+
+        let (code_tx, code_rx) = std_mpsc::channel();
+        let (events, sent_events) = page(move |e| {
+            if e["type"] == "code" {
+                let _ = code_tx.send(e["code"].as_str().unwrap().to_string());
+            }
+        });
+        let sender = Arc::new(Transfer::default());
+        let (h, t) = (held.clone(), sender.clone());
+        let send = tokio::spawn(async move { send_selection(&h, &events, &t).await });
+        let code =
+            tokio::task::spawn_blocking(move || code_rx.recv_timeout(Duration::from_secs(20)))
+                .await
+                .unwrap()
+                .expect("the sender printed no code");
+
+        // The receiver accepts and leaves the share question open: the sender waits delivered.
+        let receiver = Arc::new(Transfer::default());
+        let handle = receiver.clone();
+        let (events, _) = page(move |e| {
+            if e["type"] == "offer" {
+                handle.answer(true);
+            }
+        });
+        let out = dir.path().join("out");
+        let r = receiver.clone();
+        let receiving = tokio::spawn(async move { receive_into(&code, &out, &events, &r).await });
+        let waited = Instant::now();
+        while first_of(&sent_events, "delivered").is_none() {
+            assert!(
+                waited.elapsed() < Duration::from_secs(15),
+                "never delivered"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // A second send while that one waits is busy and takes nothing from the selection.
+        held.selection
+            .lock()
+            .unwrap()
+            .add(collect(vec![extra.clone()], &config).unwrap());
+        let (busy_events, _) = page(|_| {});
+        let busy = send_selection(&held, &busy_events, &sender)
+            .await
+            .unwrap_err();
+        assert_eq!(busy.kind, "busy");
+        assert_eq!(selected(), [single.clone(), extra.clone()]);
+
+        // Dismissing the wait: what was delivered leaves the selection, the rest stays.
+        sender.cancel();
+        let dismissed = tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dismissed.unwrap_err().kind, "cancelled");
+        assert_eq!(selected(), std::slice::from_ref(&extra));
+
+        // A send refused right after that delivered one keeps the whole selection.
+        held.selection
+            .lock()
+            .unwrap()
+            .add(vec![picked(config.clone())]);
+        let (refused_events, _) = page(|_| {});
+        let refused = send_selection(&held, &refused_events, &sender)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, "explained");
+        assert_eq!(selected(), [extra, config]);
+
+        receiver.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(15), receiving).await;
+    }
+
+    // One test, because the endpoints and config dir are process-wide environment variables.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_window_backend_sends_receives_declines_and_cancels() {
+        let _env = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        servers(dir.path()).await;
 
         // Settings show the file's own values; Check does not write them.
         let config_dir = dir.path().join("config");
@@ -1197,7 +1855,8 @@ mod tests {
         std::fs::write(&big, vec![9u8; 48 * 1024 * 1024]).unwrap();
 
         // 1. Accepted: a folder and a file arrive intact.
-        let (send, code, _, sent_events) = start_send(vec![folder.clone(), single.clone()]).await;
+        let (send, code, sender, sent_events) =
+            start_send(vec![folder.clone(), single.clone()]).await;
         let receiver = Arc::new(Transfer::default());
         let answering = receiver.clone();
         let (events, recv_events) = page(move |e| {
@@ -1278,6 +1937,23 @@ mod tests {
                 .fingerprint()
         );
         assert!(first_of(&recv_events, "shareQuestion").is_some());
+        // Saving a contact after the transfer names it by id; Rust holds the fingerprint.
+        let held_by = |transfer: &Transfer, event: &serde_json::Value| {
+            let id = event["transferId"].as_u64().expect("a transfer id");
+            transfer.peers.get(id).map(|fp| trust::hex(&fp))
+        };
+        assert_eq!(
+            held_by(&sender, &recipient).as_ref(),
+            recipient["fingerprint"]
+                .as_str()
+                .map(str::to_string)
+                .as_ref()
+        );
+        let offer = first_of(&recv_events, "offer").unwrap();
+        assert_eq!(
+            held_by(&receiver, &offer).as_deref(),
+            offer["senderFingerprint"].as_str()
+        );
 
         // 2. Declined: the sender is told, nothing is written; the sender is now known.
         let (send, code, _, _) = start_send(vec![single.clone()]).await;
@@ -1301,9 +1977,14 @@ mod tests {
         let (send, _code, sender, _) = start_send(vec![single.clone()]).await;
         // Only one transfer at a time.
         let (busy_events, _) = page(|_| {});
-        let busy = send_by_code(vec![single.clone()], &busy_events, &sender)
-            .await
-            .unwrap_err();
+        let busy = send_by_code(
+            vec![single.clone()],
+            &busy_events,
+            &sender,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(busy.kind, "busy");
         sender.cancel();
         let cancelled = tokio::time::timeout(Duration::from_secs(5), send)

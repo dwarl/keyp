@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::download_mark::{mark_downloaded, mark_tree};
 use crate::manifest::Offer;
 use crate::{collision, hash_and_size, CoreError, CoreResult};
 
@@ -241,6 +242,7 @@ impl Staging {
         for name in names {
             let path = out_dir.join(name);
             fs::rename(self.path(name), &path)?;
+            mark_tree(&path, mark_downloaded);
             paths.push(path);
         }
         self.discard();

@@ -29,6 +29,16 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
+/// A fingerprint (64 hex chars) grouped for humans: 16 groups of 4 separated by single spaces.
+/// Display only; stored and transmitted fingerprints stay ungrouped.
+pub fn fingerprint_grouped(hex: &str) -> String {
+    hex.as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,5 +53,15 @@ mod tests {
         assert_eq!(display_safe("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
         assert_eq!(display_safe("\u{2066}x\u{2069}\u{200F}y\u{061C}"), "xy");
         assert_eq!(display_safe("café 日本"), "café 日本");
+    }
+
+    #[test]
+    fn fingerprint_groups_of_four() {
+        let hex = "0123456789abcdef".repeat(4);
+        let g = fingerprint_grouped(&hex);
+        assert_eq!(g.len(), 79);
+        assert_eq!(g.split(' ').count(), 16);
+        assert!(g.split(' ').all(|p| p.len() == 4));
+        assert_eq!(g.replace(' ', ""), hex);
     }
 }

@@ -39,12 +39,14 @@ use keyp_wire::relay::{
 
 use crate::direct::{decode as decode_direct, DirectFrame, DATA_HEADER_LEN as DIRECT_HEADER_LEN};
 use crate::ice::{run_ice, IceState, InboundSignal};
+use crate::signal::SignalKey;
 use crate::socket::UdpDatagramSocket;
 
 mod candidate;
 mod checks;
 mod direct;
 mod ice;
+mod signal;
 mod socket;
 
 pub use socket::DatagramSocket;
@@ -105,17 +107,19 @@ impl Drop for MagicSocket {
 }
 
 impl MagicSocket {
-    /// Bind a real UDP socket, then connect via the relay over it.
+    /// Bind a real UDP socket, then connect via the relay over it. `signal_secret` is the
+    /// per-send secret both peers share; candidate lists are sealed with a key derived from it.
     pub async fn connect_via_relay(
         relay_addr: SocketAddr,
         session_id: [u8; 16],
         role: Role,
+        signal_secret: &[u8; 32],
     ) -> Result<Arc<Self>> {
         let std_socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
         std_socket.set_nonblocking(true)?;
         let socket: Arc<dyn DatagramSocket> =
             Arc::new(UdpDatagramSocket::new(UdpSocket::from_std(std_socket)?));
-        Self::connect_via_relay_on(socket, relay_addr, session_id, role).await
+        Self::connect_via_relay_on(socket, relay_addr, session_id, role, signal_secret).await
     }
 
     /// Connect via the relay over an externally-provided datagram socket (e.g. a NAT simulator).
@@ -124,6 +128,7 @@ impl MagicSocket {
         relay_addr: SocketAddr,
         session_id: [u8; 16],
         role: Role,
+        signal_secret: &[u8; 32],
     ) -> Result<Arc<Self>> {
         let register = RelayFrame::Register(RegisterBody {
             version: RELAY_VERSION,
@@ -163,7 +168,6 @@ impl MagicSocket {
 
         let state = Arc::new(Mutex::new(IceState::default()));
         let active_direct = Arc::new(Mutex::new(None::<SocketAddr>));
-        let controlling = matches!(role, Role::B);
         let (inbound_tx, inbound_rx) = mpsc::channel::<InboundSignal>(SIGNAL_QUEUE);
         let (quic_tx, quic_rx) = mpsc::channel::<Bytes>(QUIC_QUEUE);
 
@@ -237,7 +241,8 @@ impl MagicSocket {
             ice_socket,
             relay_addr,
             session_id,
-            controlling,
+            role,
+            SignalKey::derive(signal_secret),
             ice_state,
             ice_active,
             inbound_rx,
@@ -565,10 +570,10 @@ mod tests {
         let pin = identity.id_fingerprint();
 
         // Sender = QUIC server (role A); receiver = QUIC client (role B).
-        let sender_sock = MagicSocket::connect_via_relay(relay, session_id, Role::A)
+        let sender_sock = MagicSocket::connect_via_relay(relay, session_id, Role::A, &[9u8; 32])
             .await
             .unwrap();
-        let receiver_sock = MagicSocket::connect_via_relay(relay, session_id, Role::B)
+        let receiver_sock = MagicSocket::connect_via_relay(relay, session_id, Role::B, &[9u8; 32])
             .await
             .unwrap();
 
@@ -608,10 +613,10 @@ mod tests {
         let relay = spawn_test_relay().await;
         let session_id = [88u8; 16];
 
-        let a = MagicSocket::connect_via_relay(relay, session_id, Role::A)
+        let a = MagicSocket::connect_via_relay(relay, session_id, Role::A, &[9u8; 32])
             .await
             .unwrap();
-        let b = MagicSocket::connect_via_relay(relay, session_id, Role::B)
+        let b = MagicSocket::connect_via_relay(relay, session_id, Role::B, &[9u8; 32])
             .await
             .unwrap();
 
@@ -636,10 +641,10 @@ mod tests {
         let relay = spawn_test_relay().await;
         let session_id = [77u8; 16];
 
-        let a = MagicSocket::connect_via_relay(relay, session_id, Role::A)
+        let a = MagicSocket::connect_via_relay(relay, session_id, Role::A, &[9u8; 32])
             .await
             .unwrap();
-        let b = MagicSocket::connect_via_relay(relay, session_id, Role::B)
+        let b = MagicSocket::connect_via_relay(relay, session_id, Role::B, &[9u8; 32])
             .await
             .unwrap();
 

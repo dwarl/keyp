@@ -94,10 +94,10 @@ async fn full_cone_peers_punch_a_direct_path_and_transfer() {
     let pin = sender.id_fingerprint();
     let session_id = [201u8; 16];
 
-    let magic_a = MagicSocket::connect_via_relay_on(sock_a, relay, session_id, Role::A)
+    let magic_a = MagicSocket::connect_via_relay_on(sock_a, relay, session_id, Role::A, &[9u8; 32])
         .await
         .unwrap();
-    let magic_b = MagicSocket::connect_via_relay_on(sock_b, relay, session_id, Role::B)
+    let magic_b = MagicSocket::connect_via_relay_on(sock_b, relay, session_id, Role::B, &[9u8; 32])
         .await
         .unwrap();
 
@@ -127,10 +127,10 @@ async fn symmetric_peers_fall_back_to_the_relay_and_still_transfer() {
     let pin = sender.id_fingerprint();
     let session_id = [202u8; 16];
 
-    let magic_a = MagicSocket::connect_via_relay_on(sock_a, relay, session_id, Role::A)
+    let magic_a = MagicSocket::connect_via_relay_on(sock_a, relay, session_id, Role::A, &[9u8; 32])
         .await
         .unwrap();
-    let magic_b = MagicSocket::connect_via_relay_on(sock_b, relay, session_id, Role::B)
+    let magic_b = MagicSocket::connect_via_relay_on(sock_b, relay, session_id, Role::B, &[9u8; 32])
         .await
         .unwrap();
 
@@ -147,4 +147,40 @@ async fn symmetric_peers_fall_back_to_the_relay_and_still_transfer() {
         magic_a.active_direct().is_none(),
         "still no direct path after a relayed transfer between symmetric NATs"
     );
+}
+
+/// Peers holding different secrets cannot open each other's sealed candidate lists: no direct
+/// path, even through punchable NATs, but the transfer still completes over the relay. Rejection of
+/// plaintext lists is unit-tested in `signal.rs`.
+#[tokio::test]
+async fn mismatched_secrets_stay_on_relay_and_transfer() {
+    let mut h = Harness::new();
+    let relay = h.relay_addr;
+    let (map, filt) = Mapping::full_cone();
+    let sock_a: Arc<dyn DatagramSocket> = h.peer(map, filt);
+    let sock_b: Arc<dyn DatagramSocket> = h.peer(map, filt);
+
+    let sender = Identity::generate().unwrap();
+    let pin = sender.id_fingerprint();
+    let session_id = [203u8; 16];
+
+    let magic_a = MagicSocket::connect_via_relay_on(sock_a, relay, session_id, Role::A, &[9u8; 32])
+        .await
+        .unwrap();
+    let magic_b = MagicSocket::connect_via_relay_on(sock_b, relay, session_id, Role::B, &[8u8; 32])
+        .await
+        .unwrap();
+
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < until {
+        assert!(
+            magic_a.active_direct().is_none() && magic_b.active_direct().is_none(),
+            "peers with different secrets must not find a direct path"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(magic_a.remote_candidates().is_empty() && magic_b.remote_candidates().is_empty());
+
+    transfer(magic_a.clone(), magic_b.clone(), sender, pin).await;
+    assert!(magic_a.active_direct().is_none() && magic_b.active_direct().is_none());
 }

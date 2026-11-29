@@ -73,7 +73,7 @@ pub enum TransferEvent {
     /// The peer connected. When receiving by key or code, its identity matched the pinned one.
     Connected,
     /// The network path in use; sent when it changes.
-    Path { direct: bool },
+    Path { kind: PathKind },
     /// Bytes transferred so far, counting any already held from an earlier attempt.
     Progress(u64),
     /// Sending: the files are delivered; now waiting for the recipient to share its identity.
@@ -152,6 +152,28 @@ fn connection_lost_message(sending: bool) -> &'static str {
 
 type Result<T> = std::result::Result<T, SessionError>;
 
+/// Shown when a send source is, or contains, keyp's own configuration folder.
+pub const CONFIG_REFUSED_MSG: &str =
+    "refusing to send keyp's own configuration folder (it holds your identity key)";
+
+/// Refuse a source whose files lie in keyp's config dir (a directory source is already expanded
+/// to its files, so a parent of the config dir is caught too).
+fn refuse_protected(source: &Source) -> Result<()> {
+    refuse_in(source, &crate::paths::config_dir()?)
+}
+
+fn refuse_in(source: &Source, config_dir: &Path) -> Result<()> {
+    let config = crate::paths::canonical_or_raw(config_dir);
+    if source
+        .paths()
+        .iter()
+        .any(|p| crate::paths::is_protected_in(p, &config))
+    {
+        return Err(SessionError::Explained(CONFIG_REFUSED_MSG.to_string()));
+    }
+    Ok(())
+}
+
 fn usage(e: anyhow::Error) -> SessionError {
     SessionError::Usage(format!("{e:#}"))
 }
@@ -169,6 +191,7 @@ pub async fn send_by_key(
     config: &Config,
     events: UnboundedSender<TransferEvent>,
 ) -> Result<SendOutcome> {
+    refuse_protected(source)?;
     let identity = load_or_generate()?;
     let relay_url = config.relay_url().map_err(usage)?;
     let discovery_addr = resolve(&config.discovery_url().map_err(usage)?)
@@ -178,7 +201,7 @@ pub async fn send_by_key(
 
     let session_id = new_session_id()?;
     let auth_secret = new_auth_secret()?;
-    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
+    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A, &auth_secret)
         .await
         .map_err(SessionError::Network)?;
     let server = Server::bind_on(magic.clone(), &identity)?;
@@ -272,6 +295,7 @@ pub async fn send_by_code(
     config: &Config,
     events: UnboundedSender<TransferEvent>,
 ) -> Result<SendOutcome> {
+    refuse_protected(source)?;
     let identity = load_or_generate()?;
     let relay_url = config.relay_url().map_err(usage)?;
     let discovery_addr = resolve(&config.discovery_url().map_err(usage)?)
@@ -281,7 +305,7 @@ pub async fn send_by_code(
 
     let session_id = new_session_id()?;
     let auth_secret = new_auth_secret()?;
-    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
+    let magic = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A, &auth_secret)
         .await
         .map_err(SessionError::Network)?;
     let server = Server::bind_on(magic.clone(), &identity)?;
@@ -312,6 +336,7 @@ pub async fn send_direct(
     listen: SocketAddr,
     events: UnboundedSender<TransferEvent>,
 ) -> Result<SendOutcome> {
+    refuse_protected(source)?;
     let identity = load_or_generate()?;
     let server = Server::bind(listen, &identity)?;
     emit(
@@ -453,11 +478,11 @@ async fn peer_cancel<T>(
         }
         _ => {}
     }
-    result.map_err(|e| classify(e, started.load(Ordering::Relaxed), sending))
+    result.map_err(|e| classify_error(e, started.load(Ordering::Relaxed), sending))
 }
 
 /// Map a failed transfer; `started` means the offer was accepted.
-fn classify(e: CoreError, started: bool, sending: bool) -> SessionError {
+fn classify_error(e: CoreError, started: bool, sending: bool) -> SessionError {
     match e {
         // OS-coded I/O errors are local (disk full, permissions); only stream errors are lost links.
         CoreError::Io(ref io) if started && io.raw_os_error().is_none() => {
@@ -557,9 +582,10 @@ pub async fn receive(
     let relay_addr = resolve(&info.relay_addr)
         .await
         .map_err(SessionError::Network)?;
-    let magic = MagicSocket::connect_via_relay(relay_addr, info.session_id, Role::B)
-        .await
-        .map_err(SessionError::Network)?;
+    let magic =
+        MagicSocket::connect_via_relay(relay_addr, info.session_id, Role::B, &info.auth_secret)
+            .await
+            .map_err(SessionError::Network)?;
     let connection = connect_on(magic.clone(), SYNTHETIC_PEER_ADDR, info.id_fingerprint)
         .await
         .map_err(|e| {
@@ -697,6 +723,28 @@ fn progress<'a>(
     }
 }
 
+/// How the peer is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    Relay,
+    DirectLan,
+    DirectInternet,
+}
+
+/// Classify the active direct address; `None` means traffic goes through the relay.
+/// LAN is IPv4 private, link-local or loopback; everything else (CGNAT, IPv6) is Internet.
+pub fn classify(addr: Option<SocketAddr>) -> PathKind {
+    match addr.map(|a| a.ip()) {
+        None => PathKind::Relay,
+        Some(std::net::IpAddr::V4(ip))
+            if ip.is_private() || ip.is_link_local() || ip.is_loopback() =>
+        {
+            PathKind::DirectLan
+        }
+        Some(_) => PathKind::DirectInternet,
+    }
+}
+
 /// Stops the path watcher when dropped, including when the session itself is dropped.
 struct PathWatcher(tokio::task::JoinHandle<()>);
 
@@ -714,10 +762,10 @@ fn spawn_path_watcher(
     PathWatcher(tokio::spawn(async move {
         let mut last = None;
         loop {
-            let direct = magic.active_direct().is_some();
-            if last != Some(direct) {
-                last = Some(direct);
-                emit(&events, TransferEvent::Path { direct });
+            let kind = classify(magic.active_direct());
+            if last != Some(kind) {
+                last = Some(kind);
+                emit(&events, TransferEvent::Path { kind });
             }
             tokio::time::sleep(PATH_POLL).await;
         }
@@ -775,6 +823,52 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn source_in_config_dir_is_refused_before_any_network_work() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("keyp");
+        std::fs::create_dir(&cfg).unwrap();
+        std::fs::write(cfg.join("identity.pem"), b"k").unwrap();
+        std::fs::write(d.path().join("ok.txt"), b"x").unwrap();
+
+        let bad = keyp_core::prepare(std::slice::from_ref(&cfg))
+            .await
+            .unwrap();
+        let parent = keyp_core::prepare(&[d.path().to_path_buf()]).await.unwrap();
+        let ok = keyp_core::prepare(&[d.path().join("ok.txt")])
+            .await
+            .unwrap();
+        for s in [&bad, &parent] {
+            assert!(matches!(
+                refuse_in(s, &cfg),
+                Err(SessionError::Explained(m)) if m == CONFIG_REFUSED_MSG
+            ));
+        }
+        assert!(refuse_in(&ok, &cfg).is_ok());
+    }
+
+    fn kind_of(ip: &str) -> PathKind {
+        classify(Some(SocketAddr::new(ip.parse().unwrap(), 4000)))
+    }
+
+    #[test]
+    fn classify_splits_lan_from_internet() {
+        assert_eq!(classify(None), PathKind::Relay);
+        for ip in [
+            "192.168.1.5",
+            "10.0.0.2",
+            "172.16.0.1",
+            "172.31.255.255",
+            "169.254.3.4",
+            "127.0.0.1",
+        ] {
+            assert_eq!(kind_of(ip), PathKind::DirectLan, "{ip}");
+        }
+        for ip in ["172.32.0.1", "100.64.0.1", "8.8.8.8", "2001:db8::1"] {
+            assert_eq!(kind_of(ip), PathKind::DirectInternet, "{ip}");
+        }
+    }
+
+    #[tokio::test]
     async fn resolve_strips_a_scheme_prefix() {
         let a = resolve("127.0.0.1:7824").await.unwrap();
         let b = resolve("quic://127.0.0.1:7824").await.unwrap();
@@ -824,22 +918,22 @@ mod tests {
     #[test]
     fn late_failure_is_connection_lost() {
         for sending in [true, false] {
-            let e = classify(io(), true, sending);
+            let e = classify_error(io(), true, sending);
             assert!(matches!(e, SessionError::ConnectionLost { sending: s } if s == sending));
         }
-        assert!(classify(CoreError::Protocol("x".into()), true, false)
+        assert!(classify_error(CoreError::Protocol("x".into()), true, false)
             .to_string()
             .contains("receive again"));
-        assert!(classify(io(), true, true)
+        assert!(classify_error(io(), true, true)
             .to_string()
             .contains("send the same files again"));
         // Other classes stay as they were.
         assert!(matches!(
-            classify(CoreError::PeerReported("x".into()), true, true),
+            classify_error(CoreError::PeerReported("x".into()), true, true),
             SessionError::Other(_)
         ));
         assert!(matches!(
-            classify(CoreError::Busy("x".into()), true, false),
+            classify_error(CoreError::Busy("x".into()), true, false),
             SessionError::Usage(_)
         ));
     }
@@ -848,17 +942,17 @@ mod tests {
     fn local_failures_stay_visible() {
         let disk_full = CoreError::Io(std::io::Error::from_raw_os_error(28));
         assert!(matches!(
-            classify(disk_full, true, false),
+            classify_error(disk_full, true, false),
             SessionError::Network(_)
         ));
         let changed = CoreError::SourceChanged("a".into());
         assert!(matches!(
-            classify(changed, true, true),
+            classify_error(changed, true, true),
             SessionError::Usage(_)
         ));
         let unconfirmed = CoreError::NotConfirmed(std::io::Error::other("x"));
         assert!(matches!(
-            classify(unconfirmed, true, false),
+            classify_error(unconfirmed, true, false),
             SessionError::Network(_)
         ));
     }
@@ -866,11 +960,11 @@ mod tests {
     #[test]
     fn early_failure_keeps_old_message() {
         assert!(matches!(
-            classify(io(), false, true),
+            classify_error(io(), false, true),
             SessionError::Network(_)
         ));
         assert!(matches!(
-            classify(CoreError::Protocol("x".into()), false, false),
+            classify_error(CoreError::Protocol("x".into()), false, false),
             SessionError::Network(_)
         ));
     }

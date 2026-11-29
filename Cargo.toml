@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -53,6 +53,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Shared, sliceable byte buffers (already pulled in by quinn) for the zero-copy receive path.
 bytes = "1"
+if-addrs = "0.15"
+# setxattr for the macOS quarantine mark.
+libc = "0.2"
 
 # Lints applied workspace-wide. CI additionally runs `clippy -D warnings`.
 [workspace.lints.clippy]

@@ -56,6 +56,11 @@ impl Source {
         &self.offer
     }
 
+    /// Local path of every file to be sent, in offer order.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
     /// Symlinks and special files found inside directories, which are not sent.
     pub fn skipped(&self) -> &[PathBuf] {
         &self.skipped
@@ -376,10 +381,19 @@ pub(crate) fn validate_path(path: &str) -> bool {
                     || is_windows_device_name(part));
             !matches!(part, "" | "." | "..")
                 && !part.contains('\\')
-                && !part.chars().any(char::is_control)
+                && !part.chars().any(|c| c.is_control() || is_format_char(c))
                 && !windows_unsafe
                 && !is_staging_name(part)
         })
+}
+
+/// Invisible characters that let a name pose as another (bidi overrides, zero-width, BOM).
+/// ZWNJ/ZWJ (U+200C/D) stay allowed: emoji sequences and Persian/Indic scripts need them.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}' | '\u{200E}' | '\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 /// Whether Windows maps `part` to a device (`NUL.txt` opens `NUL`), whatever the extension.
@@ -400,7 +414,32 @@ fn is_windows_device_name(part: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_windows_device_name;
+    use super::{is_windows_device_name, validate_path};
+
+    #[test]
+    fn format_characters_are_refused() {
+        for path in [
+            "invoice\u{202E}fdp.docm",
+            "a\u{200B}b.txt",
+            "a\u{200E}b.txt",
+            "a\u{200F}b.txt",
+            "\u{FEFF}x",
+            "soft\u{00AD}hyphen",
+            "dir\u{202E}x/a.txt",
+            "a\u{2066}b",
+        ] {
+            assert!(!validate_path(path), "{path:?}");
+        }
+        for path in [
+            "résumé.pdf",
+            "日本語.txt",
+            "emoji 😀.png",
+            "\u{0645}\u{200C}\u{0627}.txt",
+            "👨\u{200D}💻.png",
+        ] {
+            assert!(validate_path(path), "{path:?}");
+        }
+    }
 
     #[test]
     fn windows_device_names_are_recognised() {

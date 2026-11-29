@@ -1,9 +1,11 @@
 // keyp window: send by short code, receive by code or kp_ key, contacts, settings.
 // Everything a peer controls (file names, labels, messages) goes into the page as text, never HTML.
 
+// Paths never cross from the page to Rust: Rust's own pickers and drop handler hold them, and the
+// page names a selected or received item by its opaque id.
 const { invoke, Channel } = window.__TAURI__.core;
 const { getCurrentWebview } = window.__TAURI__.webview;
-const dialog = window.__TAURI__.dialog;
+const { listen } = window.__TAURI__.event;
 
 const CODE_TTL_MS = 10 * 60 * 1000;
 const GRID_TILES = 12;
@@ -117,7 +119,9 @@ const state = {
   dragging: false,
   settings: null,
   settingsBanner: false,
+  settingsError: null,
   checks: null,
+  outDirName: null, // the folder picked for receiving; the default download folder when null
   send: freshSend(),
   recv: freshRecv(),
   contacts: freshContacts(),
@@ -134,9 +138,10 @@ function freshSend(items = []) {
     hashing: null, // { done, total } while preparing
     xfer: null,
     error: null,
+    addError: null, // why the last pick or drop was refused
     delivered: false,
     receiverAuthed: false,
-    recipient: undefined, // set by the 'recipient' event: { fingerprint, name }
+    recipient: undefined, // set by the 'recipient' event: { fingerprint, name, transferId }
     save: freshSave(),
   };
 }
@@ -176,7 +181,7 @@ function freshContacts() {
 }
 
 function freshTransfer(total, done = 0) {
-  return { total, done, direct: null, meter: newMeter(performance.now(), done) };
+  return { total, done, path: null, meter: newMeter(performance.now(), done) };
 }
 
 function serverReady() {
@@ -191,23 +196,41 @@ function busy() {
 
 // ---- sending -----------------------------------------------------------------------------------
 
-async function addPaths(paths) {
-  if (!paths?.length) return;
-  if (state.send.phase !== 'idle') {
-    if (busy()) return;
-    state.send = freshSend(state.send.phase === 'done' ? [] : state.send.items);
-  }
-  const found = await invoke('inspect', { paths });
-  const known = new Set(state.send.items.map((i) => i.path));
-  for (const item of found) if (!known.has(item.path)) state.send.items.push(item);
+/// Leave a finished or failed send for a new selection; false while a transfer runs.
+function readyToAdd() {
+  if (state.send.phase === 'idle') return true;
+  if (busy()) return false;
+  state.send = freshSend(state.send.phase === 'done' ? [] : state.send.items);
+  return true;
+}
+
+/// Show the selection Rust holds after a pick or a drop.
+function showSelection(items) {
+  if (!readyToAdd()) return;
+  state.send.items = items;
+  state.send.addError = null;
+  showAddResult();
+}
+
+function showAddError(e) {
+  if (!readyToAdd()) return;
+  state.send.addError = errorText(e);
+  showAddResult();
+}
+
+function showAddResult() {
+  if (state.mode === 'settings') return; // seen on going back
   if (state.mode !== 'send') switchMode('send');
   else render();
 }
 
 async function pick(directory) {
   closeMenu();
-  const chosen = await dialog.open({ multiple: !directory, directory });
-  if (chosen) addPaths(Array.isArray(chosen) ? chosen : [chosen]);
+  try {
+    showSelection(await invoke('pick_send', { directory }));
+  } catch (e) {
+    showAddError(e);
+  }
 }
 
 async function startSend() {
@@ -220,7 +243,7 @@ async function startSend() {
   const events = new Channel();
   events.onmessage = onSendEvent;
   try {
-    await invoke('send', { paths: s.items.map((i) => i.path), events });
+    await invoke('send', { events });
     s.phase = 'done';
   } catch (e) {
     // Dismissing the post-delivery wait still leaves a delivered transfer.
@@ -259,7 +282,7 @@ function onSendEvent(ev) {
       s.xfer = freshTransfer(s.total);
       break;
     case 'path':
-      if (s.xfer) s.xfer.direct = ev.direct;
+      if (s.xfer) s.xfer.path = ev.kind;
       return updateTransfer(s.xfer);
     case 'progress':
       if (s.xfer) track(s.xfer, ev.done);
@@ -269,7 +292,7 @@ function onSendEvent(ev) {
       s.phase = 'delivered';
       break;
     case 'recipient':
-      s.recipient = { fingerprint: ev.fingerprint, name: ev.name };
+      s.recipient = { fingerprint: ev.fingerprint, name: ev.name, transferId: ev.transferId };
       break;
     default:
       return;
@@ -290,11 +313,7 @@ async function startReceive() {
   const events = new Channel();
   events.onmessage = onRecvEvent;
   try {
-    state.recv.result = await invoke('receive', {
-      input,
-      outDir: state.settings.downloadDir,
-      events,
-    });
+    state.recv.result = await invoke('receive', { input, events });
     state.recv.phase = 'done';
   } catch (e) {
     if (e?.kind === 'cancelled' || e?.kind === 'declined') {
@@ -326,8 +345,8 @@ function onRecvEvent(ev) {
       r.phase = 'offer';
       break;
     case 'path':
-      if (r.xfer) r.xfer.direct = ev.direct;
-      else r.direct = ev.direct;
+      if (r.xfer) r.xfer.path = ev.kind;
+      else r.path = ev.kind;
       return updateTransfer(r.xfer);
     case 'progress':
       if (r.xfer) track(r.xfer, ev.done);
@@ -359,7 +378,7 @@ async function answerShare(share) {
 async function saveSender(r) {
   const save = r.save;
   try {
-    await invoke('save_contact', { name: save.name, fingerprint: r.offer.senderFingerprint });
+    await invoke('save_contact_from_transfer', { transferId: r.offer.transferId, name: save.name });
     save.saved = save.name.trim();
     save.error = null;
   } catch (e) {
@@ -373,16 +392,16 @@ async function answer(accept) {
   if (accept) {
     r.phase = 'transfer';
     r.xfer = freshTransfer(r.offer.total, r.offer.present);
-    r.xfer.direct = r.direct ?? null;
+    r.xfer.path = r.path ?? null;
     render();
   }
   await invoke('answer', { accept });
 }
 
 async function chooseOutDir() {
-  const dir = await dialog.open({ directory: true, defaultPath: state.settings.downloadDir });
-  if (dir) {
-    state.settings.downloadDir = dir;
+  const name = await invoke('pick_out_dir');
+  if (name) {
+    state.outDirName = name;
     render();
   }
 }
@@ -454,13 +473,14 @@ function updateTransfer(x) {
   document.getElementById('xfer-eta').textContent =
     stats && stats.eta !== null ? fmtDuration(stats.eta) : '—';
   const path = document.getElementById('xfer-path');
-  path.replaceChildren(...pathPill(x.direct).childNodes);
-  path.className = pathPill(x.direct).className;
+  path.replaceChildren(...pathPill(x.path).childNodes);
+  path.className = pathPill(x.path).className;
 }
 
-function pathPill(direct) {
-  if (direct === true) return h('span', { class: 'pill green' }, icon('link'), h('span', {}, 'Direct'));
-  if (direct === false) return h('span', { class: 'pill blue' }, icon('link'), h('span', {}, 'Via relay'));
+function pathPill(path) {
+  if (path === 'lan') return h('span', { class: 'pill green' }, icon('link'), h('span', {}, 'Direct · LAN'));
+  if (path === 'internet') return h('span', { class: 'pill green' }, icon('link'), h('span', {}, 'Direct · Internet'));
+  if (path === 'relay') return h('span', { class: 'pill blue' }, icon('link'), h('span', {}, 'Via relay'));
   return h('span', { class: 'pill' }, h('span', {}, 'Connecting…'));
 }
 
@@ -543,13 +563,13 @@ function grid(tiles, { dim, hint, more = 0 } = {}) {
 }
 
 function sendTiles(removable) {
-  return state.send.items.map((item, i) =>
+  return state.send.items.map((item) =>
     itemTile(
       { ...item, sizeLabel: fmtBytes(item.bytes) },
       removable
         ? {
-            onRemove: () => {
-              state.send.items.splice(i, 1);
+            onRemove: async () => {
+              state.send.items = await invoke('selection_remove', { id: item.id });
               render();
             },
           }
@@ -622,6 +642,8 @@ function viewSend() {
   const totalFiles = s.items.reduce((n, i) => n + i.files, 0);
   const cancel = h('button', { class: 'btn', onClick: () => invoke('cancel') }, 'Cancel');
 
+  const addError = s.addError && h('div', { class: 'note error' }, s.addError);
+
   switch (s.phase) {
     case 'idle':
       if (!s.items.length) {
@@ -631,6 +653,7 @@ function viewSend() {
             grid([], {
               hint: [icon('up'), 'Drop files or folders here', h('small', {}, 'They are sent end-to-end encrypted')],
             }),
+            addError,
           ],
           actions: [addButton()],
         };
@@ -643,6 +666,7 @@ function viewSend() {
             pill('green', 'Ready to send'),
           ),
           grid(sendTiles(true)),
+          addError,
         ],
         actions: [
           addButton(),
@@ -709,7 +733,8 @@ function viewSend() {
             'button',
             {
               class: 'btn',
-              onClick: () => {
+              onClick: async () => {
+                await invoke('selection_clear');
                 state.send = freshSend();
                 render();
               },
@@ -744,7 +769,7 @@ function viewSend() {
   }
 }
 
-function nameForm(save, placeholder, onSave, onSkip) {
+function nameForm(save, placeholder, onSave, onSkip, saveLabel = 'Save') {
   const input = h('input', {
     class: 'text-input',
     placeholder,
@@ -761,9 +786,14 @@ function nameForm(save, placeholder, onSave, onSkip) {
     'div',
     { class: 'inline-form' },
     input,
-    h('button', { class: 'btn small primary', id: 'save-btn', onClick: onSave, disabled: !save.name.trim() }, 'Save'),
+    h('button', { class: 'btn small primary', id: 'save-btn', onClick: onSave, disabled: !save.name.trim() }, saveLabel),
     onSkip && h('button', { class: 'btn small', onClick: onSkip }, 'Skip'),
   );
+}
+
+/// 64 hex chars as 16 groups of 4 (display only; stored fingerprints stay ungrouped).
+function groupFingerprint(hex) {
+  return (hex.match(/.{1,4}/g) || []).join(' ');
 }
 
 /// What the sender learns about the recipient after delivery (text only: names come from disk).
@@ -777,13 +807,21 @@ function recipientNote(s) {
   return h(
     'div',
     { class: 'note-block' },
-    h('div', { class: 'note' }, `Recipient shared their identity (${r.fingerprint.slice(0, 16)}…)`),
+    h('div', { class: 'note' }, 'Recipient shared their identity'),
+    h('div', { class: 'mono' }, groupFingerprint(r.fingerprint)),
+    h(
+      'div',
+      { class: 'note' },
+      `Ask the recipient to open Settings (or run \`keyp identity show\`) and compare.${
+        s.code ? ' The code already proved who received it; this check is optional.' : ''
+      }`,
+    ),
     nameForm(
       s.save,
       'Name this contact',
       async () => {
         try {
-          await invoke('save_contact', { name: s.save.name, fingerprint: r.fingerprint });
+          await invoke('save_contact_from_transfer', { transferId: r.transferId, name: s.save.name });
           s.save.saved = s.save.name.trim();
         } catch (e) {
           s.save.error = errorText(e);
@@ -794,6 +832,7 @@ function recipientNote(s) {
         s.save.skipped = true;
         render();
       },
+      'Matches — save',
     ),
     s.save.error && h('div', { class: 'note error' }, s.save.error),
   );
@@ -814,7 +853,7 @@ function senderSaveForm(r) {
 function viewReceive() {
   const r = state.recv;
   const cancel = h('button', { class: 'btn', onClick: () => invoke('cancel') }, 'Cancel');
-  const folder = basename(state.settings?.downloadDir || 'Downloads');
+  const folder = state.outDirName || basename(state.settings?.downloadDir || 'Downloads');
 
   switch (r.phase) {
     case 'idle': {
@@ -843,7 +882,7 @@ function viewReceive() {
             h(
               'div',
               { class: 'pill-row' },
-              h('button', { class: 'pill', onClick: chooseOutDir, title: state.settings?.downloadDir }, icon('down'), h('span', {}, `Save to ${folder}`)),
+              h('button', { class: 'pill', onClick: chooseOutDir, title: state.outDirName ? null : state.settings?.downloadDir }, icon('down'), h('span', {}, `Save to ${folder}`)),
             ),
           ),
           grid([], { hint: [icon('down'), 'Incoming files appear here', h('small', {}, 'A kp_… key works too')] }),
@@ -914,7 +953,7 @@ function viewReceive() {
     case 'done': {
       const res = r.result;
       const tiles = res.items.map((item) =>
-        itemTile({ name: item.name, isDir: item.isDir, sizeLabel: '' }, { onClick: () => invoke('reveal', { path: item.path }) }),
+        itemTile({ name: item.name, isDir: item.isDir, sizeLabel: '' }, { onClick: () => invoke('reveal', { id: item.id }) }),
       );
       return {
         body: [
@@ -927,7 +966,7 @@ function viewReceive() {
           senderSaveForm(r),
         ],
         actions: [
-          h('button', { class: 'btn', onClick: () => res.items[0] && invoke('reveal', { path: res.items[0].path }) }, icon('folder'), 'Show in Finder'),
+          h('button', { class: 'btn', onClick: () => res.items[0] && invoke('reveal', { id: res.items[0].id }) }, icon('folder'), 'Show in Finder'),
           h(
             'button',
             {
@@ -1024,6 +1063,7 @@ function viewSettings() {
   return {
     body: [
       state.settingsBanner && h('div', { class: 'banner' }, 'Set your keyp server to start sending and receiving.'),
+      state.settingsError && h('div', { class: 'note error' }, state.settingsError),
       h('div', { class: 'section-title' }, 'Server'),
       h('div', { class: 'card' }, field('Relay', 'relayUrl', 'host:7824'), field('Discovery', 'discoveryUrl', 'host:8443')),
       view.envOverride && h('div', { class: 'note' }, 'KEYP_RELAY_URL / KEYP_DISCOVERY_URL are set and take precedence.'),
@@ -1060,7 +1100,7 @@ function viewSettings() {
       h(
         'div',
         { class: 'card' },
-        h('div', { class: 'field' }, h('div', { class: 'grow' }, 'Fingerprint', h('div', { class: 'mono' }, view.fingerprint))),
+        h('div', { class: 'field' }, h('div', { class: 'grow' }, 'Fingerprint', h('div', { class: 'mono' }, groupFingerprint(view.fingerprint)))),
       ),
     ],
     actions: [
@@ -1103,10 +1143,9 @@ function ask(text, run) {
 
 function exportIdentity() {
   contactsAct(async () => {
-    const path = await dialog.save({ defaultPath: 'keyp-identity.pem' });
-    if (!path) throw { message: 'Export cancelled.' };
+    if (!(await invoke('pick_export_path'))) throw { message: 'Export cancelled.' };
     try {
-      await invoke('export_identity', { path });
+      await invoke('export_identity');
     } catch (e) {
       if (/exists/i.test(String(e?.message ?? e))) {
         throw { message: 'A file with that name already exists — choose a new name.' };
@@ -1118,22 +1157,22 @@ function exportIdentity() {
 
 function importIdentity() {
   contactsAct(async () => {
-    const path = await dialog.open({ multiple: false, directory: false });
-    if (!path) throw { message: 'Import cancelled.' };
-    await runImport(path, false);
+    if (!(await invoke('pick_import_path'))) throw { message: 'Import cancelled.' };
+    await runImport(false);
   });
 }
 
-async function runImport(path, force) {
+/// Import the file picked last; `force` replaces a different identity.
+async function runImport(force) {
   const c = state.contacts;
   try {
-    await invoke('import_identity', { path, force });
+    await invoke('import_identity', { force });
     c.msg = 'Restart the app to use the imported identity.';
   } catch (e) {
     if (e?.kind === 'busy') throw { message: 'Finish the transfer first.' };
     if (!force && /identity differs/.test(e?.message || '')) {
       ask('This replaces your current identity. The current one is backed up. Continue?', async () => {
-        await contactsAct(() => runImport(path, true));
+        await contactsAct(() => runImport(true));
       });
       return;
     }
@@ -1278,21 +1317,26 @@ async function copyFingerprint() {
 // ---- settings ----------------------------------------------------------------------------------
 
 async function loadSettings() {
-  const downloadDir = state.settings?.downloadDir;
   state.settings = await invoke('get_settings');
-  if (downloadDir) state.settings.downloadDir = downloadDir;
 }
 
 function openSettings(banner = false) {
   if (state.mode !== 'settings') state.back = state.mode;
   state.settingsBanner = banner;
+  state.settingsError = null;
   state.checks = null;
   state.mode = 'settings';
   render();
 }
 
 async function saveSettings() {
-  await invoke('save_settings', { settings: state.settings.settings });
+  try {
+    await invoke('save_settings', { settings: state.settings.settings });
+  } catch (e) {
+    state.settingsError = errorText(e);
+    return render();
+  }
+  state.settingsError = null;
   await loadSettings();
   state.mode = state.back;
   render();
@@ -1379,16 +1423,15 @@ function wireChrome() {
   }
   document.addEventListener('click', closeMenu);
 
+  // Only the veil: Rust adds what was dropped and reports it below.
   getCurrentWebview().onDragDropEvent((event) => {
-    const { type, paths } = event.payload;
+    const { type } = event.payload;
     const accepting = state.mode !== 'settings' && !busy();
     if (type === 'enter' || type === 'over') document.body.classList.toggle('dragging', accepting);
-    else if (type === 'leave') document.body.classList.remove('dragging');
-    else if (type === 'drop') {
-      document.body.classList.remove('dragging');
-      if (accepting) addPaths(paths);
-    }
+    else document.body.classList.remove('dragging');
   });
+  listen('selection-changed', (event) => showSelection(event.payload));
+  listen('selection-refused', (event) => showAddError({ message: event.payload }));
 
   setInterval(() => {
     const el = document.getElementById('countdown');

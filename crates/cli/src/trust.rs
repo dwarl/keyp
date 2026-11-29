@@ -37,10 +37,12 @@ pub struct TrustStore {
     contacts: Vec<Contact>,
 }
 
-/// Parse a 64-char hex fingerprint (case-insensitive) into 32 bytes.
+/// Parse a 64-char hex fingerprint (case-insensitive, whitespace ignored so the grouped display
+/// form can be pasted) into 32 bytes.
 pub fn parse_fingerprint(s: &str) -> Result<[u8; 32]> {
+    let compact: String = s.split_whitespace().collect();
     let bytes = HEXLOWER_PERMISSIVE
-        .decode(s.trim().as_bytes())
+        .decode(compact.as_bytes())
         .map_err(|_| anyhow!("not a hex fingerprint"))?;
     let arr: [u8; 32] = bytes
         .try_into()
@@ -282,6 +284,15 @@ mod tests {
     fn fingerprint_parse_rejects_bad_length() {
         assert!(parse_fingerprint("abcd").is_err());
         assert!(parse_fingerprint(&"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn fingerprint_parse_accepts_grouped_form() {
+        let grouped = vec!["abcd"; 16].join(" ");
+        assert_eq!(
+            parse_fingerprint(&format!(" {grouped}\n")).unwrap(),
+            parse_fingerprint(&"abcd".repeat(16)).unwrap()
+        );
     }
 
     #[test]

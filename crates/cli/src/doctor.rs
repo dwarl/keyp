@@ -95,16 +95,22 @@ fn check_endpoint(
     config_value: Option<String>,
     source: &str,
 ) -> (Check, Option<String>) {
-    match env_value.filter(|s| !s.is_empty()) {
-        Some(v) => (Check::ok(label, format!("{v} (env {env_name})")), Some(v)),
+    let (v, origin) = match env_value.filter(|s| !s.is_empty()) {
+        Some(v) => (v, format!("env {env_name}")),
         None => match config_value.filter(|s| !s.is_empty()) {
-            Some(v) => (Check::ok(label, format!("{v} ({source})")), Some(v)),
-            None => (
-                Check::fail(label, format!("not set ({env_name} or {source})")),
-                None,
-            ),
+            Some(v) => (v, source.to_string()),
+            None => {
+                return (
+                    Check::fail(label, format!("not set ({env_name} or {source})")),
+                    None,
+                )
+            }
         },
+    };
+    if let Err(e) = crate::config::validate_endpoint(&v) {
+        return (Check::fail(label, format!("{origin}: {e}")), None);
     }
+    (Check::ok(label, format!("{v} ({origin})")), Some(v))
 }
 
 /// Resolve a `host:port` (optionally `scheme://`-prefixed) to a socket address.
@@ -354,24 +360,40 @@ mod tests {
 
     #[test]
     fn check_endpoint_env_wins_over_config() {
-        let (c, v) = check_endpoint("ep", "X", Some("e".into()), Some("c".into()), "config.toml");
+        let (c, v) = check_endpoint(
+            "ep",
+            "X",
+            Some("e:1".into()),
+            Some("c:2".into()),
+            "config.toml",
+        );
         assert_eq!(c.status, Status::Ok);
         assert!(c.detail.contains("env X"));
-        assert_eq!(v.as_deref(), Some("e"));
+        assert_eq!(v.as_deref(), Some("e:1"));
     }
 
     #[test]
     fn check_endpoint_falls_back_to_config() {
-        let (c, v) = check_endpoint("ep", "X", None, Some("c".into()), "config.toml");
+        let (c, v) = check_endpoint("ep", "X", None, Some("c:2".into()), "config.toml");
         assert_eq!(c.status, Status::Ok);
         assert!(c.detail.contains("config.toml"));
-        assert_eq!(v.as_deref(), Some("c"));
+        assert_eq!(v.as_deref(), Some("c:2"));
     }
 
     #[test]
     fn check_endpoint_empty_env_falls_back_to_config() {
-        let (_, v) = check_endpoint("ep", "X", Some(String::new()), Some("c".into()), "x");
-        assert_eq!(v.as_deref(), Some("c"));
+        let (_, v) = check_endpoint("ep", "X", Some(String::new()), Some("c:2".into()), "x");
+        assert_eq!(v.as_deref(), Some("c:2"));
+    }
+
+    #[test]
+    fn check_endpoint_malformed_fails_and_skips_probes() {
+        let (c, v) = check_endpoint("ep", "X", Some("x/p".into()), None, "config.toml");
+        assert!(matches!(&c.status, Status::Fail(m) if m.starts_with("env X:")));
+        assert!(v.is_none());
+        let (c, v) = check_endpoint("ep", "X", None, Some("nope".into()), "config.toml");
+        assert!(matches!(&c.status, Status::Fail(m) if m.starts_with("config.toml:")));
+        assert!(v.is_none());
     }
 
     #[test]

@@ -12,8 +12,12 @@ quinn.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 getrandom.workspace = true
+ring.workspace = true
+zeroize.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 tracing.workspace = true
+if-addrs.workspace = true
 
 [dev-dependencies]
 keyp-transport = { path = "../transport" }

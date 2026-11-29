@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use keyp_cli::config::Config;
-use keyp_cli::session::{self, SessionError, TransferEvent};
+use keyp_cli::session::{self, PathKind, SessionError, TransferEvent};
 use keyp_core::{prepare, send_files, ReceiveResult, Source};
 use keyp_identity::Identity;
 use keyp_transport::Server;
@@ -395,6 +395,69 @@ async fn declined_offer_has_no_exchange() {
     assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
     assert!(!events.contains(&TransferEvent::Delivered));
     assert_eq!(recipient(&events), None);
+}
+
+/// Both sides derive the signal key from the same per-send secret, so the sealed candidate lists
+/// open and a by-code session upgrades to a direct path on loopback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_code_session_upgrades_to_direct() {
+    let config = servers().await;
+    let dir = tempfile::tempdir().unwrap();
+    let source = small_source(&dir).await;
+    let (tx, mut events) = unbounded_channel();
+    let sender_config = Config {
+        relay_url: config.relay_url.clone(),
+        discovery_url: config.discovery_url.clone(),
+        ..Config::default()
+    };
+    let sender =
+        tokio::spawn(async move { session::send_by_code(&source, &sender_config, tx).await });
+    let code = next_code(&mut events).await;
+    let info = session::locate_by_code(&code, &config).await.unwrap();
+
+    // Hold the offer until the direct path shows up, so the transfer cannot finish first.
+    let (direct_tx, direct_rx) = std::sync::mpsc::channel::<()>();
+    let (rtx, mut rx) = unbounded_channel();
+    let out = out_dir(&dir);
+    let receive = tokio::spawn(async move {
+        let decide = move |_: &_, _| {
+            tokio::task::block_in_place(|| direct_rx.recv_timeout(Duration::from_secs(10)).is_ok())
+        };
+        session::receive(&info, &out, decide, |_| false, |_| {}, rtx).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            if event
+                == (TransferEvent::Path {
+                    kind: PathKind::DirectLan,
+                })
+            {
+                return;
+            }
+        }
+        panic!("the receive ended without a direct path");
+    })
+    .await
+    .expect("no direct path within 10 s");
+    direct_tx.send(()).unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(20), receive)
+        .await
+        .expect("the receive must finish")
+        .unwrap();
+    assert!(
+        matches!(received, Ok(ReceiveResult::Completed { .. })),
+        "got {received:?}"
+    );
+    let sent = tokio::time::timeout(Duration::from_secs(20), sender)
+        .await
+        .expect("the sender must finish")
+        .unwrap();
+    assert!(
+        matches!(sent, Ok(keyp_core::SendOutcome::Completed)),
+        "{sent:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

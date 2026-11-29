@@ -77,12 +77,51 @@ fn resolve_endpoint(
     config_value: Option<String>,
     field_name: &str,
 ) -> Result<String> {
-    env_value
-        .filter(|s| !s.is_empty())
-        .or(config_value)
-        .with_context(|| {
-            format!("{env_name} not set (set {env_name} or {field_name} in config.toml)")
-        })
+    if let Some(value) = env_value.filter(|s| !s.is_empty()) {
+        validate_endpoint(&value).map_err(|e| anyhow::anyhow!("{env_name}: {e}"))?;
+        return Ok(value);
+    }
+    let value = config_value.with_context(|| {
+        format!("{env_name} not set (set {env_name} or {field_name} in config.toml)")
+    })?;
+    validate_endpoint(&value).map_err(|e| anyhow::anyhow!("{field_name} in config.toml: {e}"))?;
+    Ok(value)
+}
+
+/// Drop an optional leading `scheme://` (letters, digits, `+`, `-`, `.`), as `resolve` does.
+fn strip_scheme(s: &str) -> &str {
+    match s.split_once("://") {
+        Some((scheme, rest))
+            if !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) =>
+        {
+            rest
+        }
+        _ => s,
+    }
+}
+
+/// Check that `s` is a plain `host:port` (numeric port 1-65535; an optional `scheme://` prefix
+/// is ignored; no path, userinfo or whitespace). A shape check only; the host is not resolved here.
+pub fn validate_endpoint(s: &str) -> std::result::Result<(), String> {
+    const SHAPE: &str = "expected host:port";
+    if s.len() > 259 {
+        return Err("endpoint is too long".into());
+    }
+    let s = strip_scheme(s);
+    if s.contains(|c: char| c.is_whitespace() || "/?#@".contains(c)) {
+        return Err(format!("{SHAPE} (no path or spaces)"));
+    }
+    let (host, port) = s.rsplit_once(':').ok_or_else(|| SHAPE.to_string())?;
+    if host.is_empty() {
+        return Err(format!("{SHAPE}, the host is empty"));
+    }
+    match port.parse::<u16>() {
+        Ok(p) if p != 0 && port.bytes().all(|b| b.is_ascii_digit()) => Ok(()),
+        _ => Err("the port must be a number from 1 to 65535".into()),
+    }
 }
 
 #[cfg(test)]
@@ -166,21 +205,56 @@ mod tests {
 
     #[test]
     fn env_overrides_config() {
-        let r = resolve_endpoint("X", Some("env".into()), Some("cfg".into()), "x").unwrap();
-        assert_eq!(r, "env");
+        let r = resolve_endpoint("X", Some("e:1".into()), Some("c:2".into()), "x").unwrap();
+        assert_eq!(r, "e:1");
     }
     #[test]
     fn config_used_when_env_absent() {
-        let r = resolve_endpoint("X", None, Some("cfg".into()), "x").unwrap();
-        assert_eq!(r, "cfg");
+        let r = resolve_endpoint("X", None, Some("c:2".into()), "x").unwrap();
+        assert_eq!(r, "c:2");
     }
     #[test]
     fn empty_env_falls_back_to_config() {
-        let r = resolve_endpoint("X", Some(String::new()), Some("cfg".into()), "x").unwrap();
-        assert_eq!(r, "cfg");
+        let r = resolve_endpoint("X", Some(String::new()), Some("c:2".into()), "x").unwrap();
+        assert_eq!(r, "c:2");
     }
     #[test]
     fn neither_is_error() {
         assert!(resolve_endpoint("X", None, None, "x").is_err());
+    }
+
+    #[test]
+    fn endpoint_shape() {
+        for ok in [
+            "keyp.dwarl.com:7000",
+            "1.2.3.4:443",
+            "[::1]:7000",
+            "http://x:1",
+            "quic://h:1",
+        ] {
+            assert!(validate_endpoint(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://x:1/p",
+            "x",
+            "x:0",
+            "x:70000",
+            "x:1/p",
+            "a b:1",
+            "u@x:1",
+            ":1",
+            "x:+1",
+        ] {
+            assert!(validate_endpoint(bad).is_err(), "{bad}");
+        }
+        assert!(validate_endpoint(&format!("{}:1", "a".repeat(260))).is_err());
+    }
+
+    #[test]
+    fn resolve_rejects_bad_endpoint_naming_source() {
+        let e = resolve_endpoint("KEYP_X", Some("x:1/p".into()), None, "x_url").unwrap_err();
+        assert!(e.to_string().starts_with("KEYP_X:"), "{e}");
+        let e = resolve_endpoint("KEYP_X", None, Some("nope".into()), "x_url").unwrap_err();
+        assert!(e.to_string().starts_with("x_url in config.toml:"), "{e}");
     }
 }

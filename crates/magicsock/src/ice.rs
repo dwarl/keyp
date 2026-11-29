@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use keyp_wire::ice::{Candidate, CandidateKind, CandidateList};
-use keyp_wire::relay::RelayFrame;
+use keyp_wire::relay::{RelayFrame, Role};
 
 use crate::checks::{Action, CheckEngine};
 use crate::direct::{encode_ping, encode_pong};
+use crate::signal::SignalKey;
 use crate::socket::DatagramSocket;
 
 /// A non-QUIC frame the reader task forwards to the ICE task.
@@ -20,7 +21,7 @@ use crate::socket::DatagramSocket;
 pub enum InboundSignal {
     /// The relay told us our external address.
     Reflexive(SocketAddr),
-    /// The peer's candidate list arrived (opaque `Signal` payload).
+    /// The peer's candidate list arrived (sealed `Signal` payload).
     Signal(Vec<u8>),
     /// A direct-path connectivity-check request from `from` (`body` is a postcard `Probe`).
     Ping { from: SocketAddr, body: Vec<u8> },
@@ -41,26 +42,46 @@ const ANNOUNCE_RETRIES: u32 = 4;
 /// How often the engine is ticked for retransmits / keepalive / timeout.
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 
-fn send_candidate_list(
-    socket: &Arc<dyn DatagramSocket>,
+/// Where and how candidate lists are signaled to the peer.
+struct Signaling {
+    socket: Arc<dyn DatagramSocket>,
     relay_addr: SocketAddr,
     session_id: [u8; 16],
-    local: &[Candidate],
-) {
-    let list = CandidateList {
-        session_id,
-        candidates: local.to_vec(),
-    };
-    let Ok(payload) = keyp_wire::ice::encode_candidate_list(&list) else {
-        return;
-    };
-    if let Ok(bytes) = (RelayFrame::Signal {
-        session_id,
-        payload,
-    })
-    .encode()
-    {
-        let _ = socket.try_send_to(&bytes, relay_addr);
+    role: Role,
+    key: SignalKey,
+}
+
+impl Signaling {
+    fn send(&self, local: &[Candidate]) {
+        let list = CandidateList {
+            session_id: self.session_id,
+            candidates: local.to_vec(),
+        };
+        let Ok(plain) = keyp_wire::ice::encode_candidate_list(&list) else {
+            return;
+        };
+        let Some(payload) = self.key.seal(self.session_id, self.role, &plain) else {
+            tracing::debug!("could not seal candidate list; skipping send");
+            return;
+        };
+        if let Ok(bytes) = (RelayFrame::Signal {
+            session_id: self.session_id,
+            payload,
+        })
+        .encode()
+        {
+            let _ = self.socket.try_send_to(&bytes, self.relay_addr);
+        }
+    }
+
+    /// Open a list sealed by the peer; never accepts a plaintext one.
+    fn open(&self, payload: &[u8]) -> Option<CandidateList> {
+        let peer = match self.role {
+            Role::A => Role::B,
+            Role::B => Role::A,
+        };
+        let plain = self.key.open(self.session_id, peer, payload)?;
+        keyp_wire::ice::decode_candidate_list(&plain).ok()
     }
 }
 
@@ -82,7 +103,16 @@ async fn run_action(
             }
         }
         Action::SetActiveDirect(target) => {
-            *active_direct.lock().expect("active_direct mutex poisoned") = target;
+            let previous = std::mem::replace(
+                &mut *active_direct.lock().expect("active_direct mutex poisoned"),
+                target,
+            );
+            if previous != target {
+                match target {
+                    Some(addr) => tracing::debug!(peer = %addr, "direct path selected"),
+                    None => tracing::debug!("direct path lost, back to relay"),
+                }
+            }
         }
     }
 }
@@ -126,11 +156,19 @@ pub async fn run_ice(
     socket: Arc<dyn DatagramSocket>,
     relay_addr: SocketAddr,
     session_id: [u8; 16],
-    controlling: bool,
+    role: Role,
+    key: SignalKey,
     state: Arc<Mutex<IceState>>,
     active_direct: Arc<Mutex<Option<SocketAddr>>>,
     mut inbound_rx: mpsc::Receiver<InboundSignal>,
 ) {
+    let signaling = Signaling {
+        socket: socket.clone(),
+        relay_addr,
+        session_id,
+        role,
+        key,
+    };
     {
         let host = socket.host_candidates();
         state.lock().expect("ice state mutex poisoned").local = host;
@@ -141,10 +179,11 @@ pub async fn run_ice(
             .expect("ice state mutex poisoned")
             .local
             .clone();
-        send_candidate_list(&socket, relay_addr, session_id, &local);
+        signaling.send(&local);
         tokio::time::sleep(ANNOUNCE_INTERVAL).await;
     }
 
+    let controlling = role == Role::B;
     let mut engine = CheckEngine::new(controlling, Instant::now(), random_txid_seed());
     let mut tick = tokio::time::interval(TICK_INTERVAL);
 
@@ -169,11 +208,11 @@ pub async fn run_ice(
                         };
                         if resend {
                             let local = state.lock().expect("ice state mutex poisoned").local.clone();
-                            send_candidate_list(&socket, relay_addr, session_id, &local);
+                            signaling.send(&local);
                         }
                     }
                     InboundSignal::Signal(payload) => {
-                        if let Ok(list) = keyp_wire::ice::decode_candidate_list(&payload) {
+                        if let Some(list) = signaling.open(&payload) {
                             let was_empty = {
                                 let mut s = state.lock().expect("ice state mutex poisoned");
                                 let was_empty = s.remote.is_empty();
@@ -183,10 +222,12 @@ pub async fn run_ice(
                             if was_empty {
                                 let local =
                                     state.lock().expect("ice state mutex poisoned").local.clone();
-                                send_candidate_list(&socket, relay_addr, session_id, &local);
+                                signaling.send(&local);
                             }
                             let actions = engine.set_remote_candidates(&remote_addrs(&state), now);
                             run_actions(&socket, &active_direct, actions).await;
+                        } else {
+                            tracing::debug!("dropping unreadable candidate list");
                         }
                     }
                     InboundSignal::Ping { from, body } => {

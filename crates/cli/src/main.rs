@@ -18,7 +18,7 @@ use keyp_cli::contact::{self, ShareOverride};
 use keyp_cli::display_safe;
 use keyp_cli::identity_store::load_or_generate;
 use keyp_cli::rate::RateMeter;
-use keyp_cli::session::{self, SessionError, TransferEvent};
+use keyp_cli::session::{self, PathKind, SessionError, TransferEvent};
 use keyp_core::{
     prepare_with_progress, staging_dir, CoreError, Offer, ReceiveResult, SendOutcome, Source,
 };
@@ -241,21 +241,28 @@ async fn main() {
 fn keygen() -> Result<()> {
     let identity = load_or_generate()?;
     println!("identity ready");
-    println!("fingerprint: {}", identity.fingerprint());
+    println!(
+        "fingerprint: {}",
+        keyp_cli::fingerprint_grouped(&identity.fingerprint())
+    );
     Ok(())
 }
 
 fn run_identity(action: IdentityAction) -> Result<()> {
     use keyp_cli::identity_store::{export_to, import_from};
     match action {
-        IdentityAction::Show => println!("{}", load_or_generate()?.fingerprint()),
+        IdentityAction::Show => println!(
+            "{}",
+            keyp_cli::fingerprint_grouped(&load_or_generate()?.fingerprint())
+        ),
         IdentityAction::Export { file } => {
             export_to(&file)?;
             println!("exported to {}", file.display());
             eprintln!("warning: this file is your secret key — keep it private");
         }
         IdentityAction::Import { file, force } => {
-            let hex = |fp: [u8; 32]| data_encoding::HEXLOWER.encode(&fp);
+            let hex =
+                |fp: [u8; 32]| keyp_cli::fingerprint_grouped(&data_encoding::HEXLOWER.encode(&fp));
             let r = import_from(&file, force)?;
             let old = r.old.map_or_else(|| "none".to_string(), hex);
             println!("identity: {old} → {}", hex(r.new));
@@ -435,11 +442,11 @@ impl Bar {
         pb.set_message(parts.join(" "));
     }
 
-    fn set_path(&mut self, direct: bool) {
-        self.path = Some(if direct {
-            "path: direct"
-        } else {
-            "path: relayed"
+    fn set_path(&mut self, kind: PathKind) {
+        self.path = Some(match kind {
+            PathKind::DirectLan => "path: direct · LAN",
+            PathKind::DirectInternet => "path: direct · internet",
+            PathKind::Relay => "path: relayed",
         });
         self.refresh_message();
     }
@@ -483,6 +490,14 @@ impl Bar {
 
 /// Collect and hash what is to be sent, reporting anything that will be left out.
 async fn prepare_source(paths: &[PathBuf]) -> std::result::Result<Source, CliError> {
+    // Refuse before hashing anything; the session re-checks the expanded file list.
+    let config_dir = keyp_cli::paths::config_dir()?;
+    if paths
+        .iter()
+        .any(|p| keyp_cli::paths::is_protected_source(p, &config_dir))
+    {
+        return Err(CliError::Explained(session::CONFIG_REFUSED_MSG.to_string()));
+    }
     // The bar draws only on a terminal; output read by a script still gets a line.
     if !std::io::stderr().is_terminal() {
         eprintln!("hashing...");
@@ -527,7 +542,7 @@ async fn send(
     let total = source.offer().total_size();
     match (listen, code) {
         (Some(addr), _) => {
-            let mut view = Sending::new(total, "waiting for the receiver to connect...");
+            let mut view = Sending::new(total, "waiting for the receiver to connect...", false);
             let outcome = drive(session::send_direct(source, addr, events), rx, |e| {
                 view.show(e)
             })
@@ -539,6 +554,7 @@ async fn send(
             let mut view = Sending::new(
                 total,
                 "waiting for the receiver — the code expires in 10 minutes...",
+                true,
             );
             let outcome = drive(session::send_by_code(source, &config, events), rx, |e| {
                 view.show(e)
@@ -551,6 +567,7 @@ async fn send(
             let mut view = Sending::new(
                 total,
                 "waiting for the receiver — keep this running until the transfer completes...",
+                false,
             );
             let outcome = drive(session::send_by_key(source, &config, events), rx, |e| {
                 view.show(e)
@@ -568,13 +585,15 @@ struct Sending {
     bar: Bar,
     /// A recipient that proved its identity but is not a named contact yet.
     unsaved: Option<[u8; 32]>,
+    by_code: bool,
 }
 
 impl Sending {
-    fn new(total: u64, waiting: &'static str) -> Self {
+    fn new(total: u64, waiting: &'static str, by_code: bool) -> Self {
         Self {
             total,
             waiting,
+            by_code,
             bar: Bar::default(),
             unsaved: None,
         }
@@ -584,7 +603,10 @@ impl Sending {
         match event {
             TransferEvent::Listening { addr, fingerprint } => {
                 println!("listening on {addr}");
-                println!("your fingerprint: {fingerprint}");
+                println!(
+                    "your fingerprint: {}",
+                    keyp_cli::fingerprint_grouped(&fingerprint)
+                );
             }
             TransferEvent::Key(key) => println!("key: {key}"),
             TransferEvent::Code(code) => {
@@ -597,7 +619,7 @@ impl Sending {
             }
             TransferEvent::ReceiverAuthenticated => println!("receiver authenticated"),
             TransferEvent::Connected => self.bar.start(self.total),
-            TransferEvent::Path { direct } => self.bar.set_path(direct),
+            TransferEvent::Path { kind } => self.bar.set_path(kind),
             TransferEvent::Progress(n) => self.bar.set_position(n),
             TransferEvent::PeerFingerprint(_)
             | TransferEvent::IdentityNotDelivered
@@ -626,7 +648,7 @@ impl Sending {
                 self.bar.finish();
                 // Prompted only now, so the session's close was not held up by the prompt.
                 if let Some(fp) = self.unsaved {
-                    offer_to_save(fp);
+                    offer_to_save(fp, self.by_code);
                 }
                 Ok(())
             }
@@ -737,11 +759,13 @@ impl Receiving {
     fn show(&self, event: TransferEvent) {
         match event {
             TransferEvent::Connected => println!("connected to the sender (identity verified)"),
-            TransferEvent::PeerFingerprint(Some(fp)) => println!("sender fingerprint: {fp}"),
+            TransferEvent::PeerFingerprint(Some(fp)) => {
+                println!("sender fingerprint: {}", keyp_cli::fingerprint_grouped(&fp))
+            }
             TransferEvent::PeerFingerprint(None) => {
                 println!("warning: sender presented no certificate")
             }
-            TransferEvent::Path { direct } => self.bar.lock().unwrap().set_path(direct),
+            TransferEvent::Path { kind } => self.bar.lock().unwrap().set_path(kind),
             TransferEvent::Progress(n) => self.bar.lock().unwrap().set_position(n),
             TransferEvent::IdentityNotDelivered => {
                 println!("the sender is no longer waiting; your identity was not shared")
@@ -958,10 +982,53 @@ fn contact_name(fp: &[u8; 32]) -> Option<String> {
     store.get(fp)?.name.clone()
 }
 
-/// Offer to save a recipient that shared its identity; nothing is written without a name.
-fn offer_to_save(fp: [u8; 32]) {
+/// The comparison hint shown with the recipient's fingerprint before saving.
+fn fingerprint_hint(by_code: bool) -> &'static str {
+    if by_code {
+        "Ask the recipient to run `keyp identity show` (or open Settings in the app) and compare. The code already proved who received it; this check is optional."
+    } else {
+        "Ask the recipient to run `keyp identity show` (or open Settings in the app) and compare."
+    }
+}
+
+/// Ask whether the shown fingerprint matches; only an explicit yes counts. No terminal means no.
+fn confirm_fingerprint(is_tty: bool, read_line: impl FnOnce() -> String) -> bool {
+    if !is_tty {
+        return false;
+    }
+    print!("Does it match? [y/N] ");
+    let _ = std::io::stdout().flush();
+    matches!(
+        read_line().trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    )
+}
+
+/// The save dialogue: the name is only asked once the fingerprint is confirmed.
+fn choose_contact_name(
+    is_tty: bool,
+    confirm: impl FnOnce() -> String,
+    name: impl FnOnce() -> String,
+) -> Option<String> {
+    if !confirm_fingerprint(is_tty, confirm) {
+        return None;
+    }
+    ask_name(is_tty, name)
+}
+
+/// Offer to save a recipient that shared its identity; nothing is written without a confirmed
+/// fingerprint and a name.
+fn offer_to_save(fp: [u8; 32], by_code: bool) {
     let is_tty = std::io::stdin().is_terminal();
-    let Some(name) = ask_name(is_tty, || read_line_within(PROMPT_WAIT).unwrap_or_default()) else {
+    if is_tty {
+        println!(
+            "Recipient fingerprint: {}",
+            keyp_cli::fingerprint_grouped(&keyp_cli::trust::hex(&fp))
+        );
+        println!("{}", fingerprint_hint(by_code));
+    }
+    let read = || read_line_within(PROMPT_WAIT).unwrap_or_default();
+    let Some(name) = choose_contact_name(is_tty, read, read) else {
         if !is_tty {
             println!(
                 "to save this recipient: keyp trust add <name> {}",
@@ -1222,6 +1289,38 @@ mod tests {
         assert_eq!(ask_name(false, || panic!("must not read stdin")), None);
         assert_eq!(ask_name(true, || " \n".to_string()), None);
         assert_eq!(ask_name(true, || " bob \n".to_string()), Some("bob".into()));
+    }
+
+    #[test]
+    fn confirm_fingerprint_needs_explicit_yes() {
+        assert!(!confirm_fingerprint(false, || panic!(
+            "must not read stdin"
+        )));
+        for yes in ["y", "Y", "yes", "YES", " yes \n"] {
+            assert!(confirm_fingerprint(true, || yes.to_string()), "{yes:?}");
+        }
+        for no in ["", "\n", "n", "no", "maybe"] {
+            assert!(!confirm_fingerprint(true, || no.to_string()), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn name_is_not_asked_unless_fingerprint_confirmed() {
+        let name = || -> String { panic!("must not ask for a name") };
+        assert_eq!(choose_contact_name(true, || "n".into(), name), None);
+        assert_eq!(choose_contact_name(true, String::new, name), None);
+        assert_eq!(choose_contact_name(false, || "y".into(), name), None);
+        assert_eq!(
+            choose_contact_name(true, || "y".into(), || "bob\n".into()),
+            Some("bob".into())
+        );
+    }
+
+    #[test]
+    fn by_code_hint_says_check_is_optional() {
+        assert!(fingerprint_hint(true).contains("optional"));
+        assert!(!fingerprint_hint(false).contains("optional"));
+        assert!(fingerprint_hint(false).contains("keyp identity show"));
     }
 
     #[test]

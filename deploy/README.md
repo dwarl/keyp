@@ -157,7 +157,7 @@ keyp recv kp_…  --out ./downloads --yes
 The file should transfer and verify (BLAKE3). The session always starts through the relay, so it
 works behind any NAT, including symmetric; the peers then try to hole-punch a **direct** path and
 move the data onto it when it succeeds (the CLI progress bar shows `direct` / `relayed`, the app
-shows a *Direct* / *Via relay* pill). On the same LAN or behind friendly NATs the bytes go peer-to-peer
+shows a *Direct · LAN* / *Direct · Internet* / *Via relay* pill). On the same LAN or behind friendly NATs the bytes go peer-to-peer
 and the relay only carries the handshake; behind symmetric NATs they stay on the relay.
 
 ## Security & hardening (exposing UDP to the internet)

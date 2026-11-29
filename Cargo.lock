@@ -689,6 +689,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -739,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "keyp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -767,19 +777,21 @@ dependencies = [
 
 [[package]]
 name = "keyp-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "blake3",
  "keyp-wire",
+ "libc",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "keyp-discovery-server"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -793,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-identity"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -804,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-integration-tests"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "keyp",
  "keyp-core",
@@ -821,29 +833,33 @@ dependencies = [
 
 [[package]]
 name = "keyp-magicsock"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
+ "blake3",
  "bytes",
  "getrandom 0.2.17",
+ "if-addrs",
  "keyp-identity",
  "keyp-transport",
  "keyp-wire",
  "quinn",
+ "ring",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
 name = "keyp-observability"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "keyp-pake"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -855,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-relay-server"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -867,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-transport"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -881,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "keyp-wire"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "data-encoding",

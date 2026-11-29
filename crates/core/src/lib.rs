@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use keyp_wire::{decode, encode, is_compatible, ControlMessage, PROTOCOL_VERSION};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
+mod download_mark;
 mod manifest;
 pub use manifest::{prepare, prepare_with_progress, Offer, Source};
 mod staging;

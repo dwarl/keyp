@@ -102,7 +102,7 @@ async fn locate(handle: &str, config: &Config) -> ConnectInfo {
 /// A receiver that connects with the right pin but never sends a proof.
 async fn raw_connect(info: &ConnectInfo) -> Connection {
     let relay: SocketAddr = info.relay_addr.parse().unwrap();
-    let magic = MagicSocket::connect_via_relay(relay, info.session_id, Role::B)
+    let magic = MagicSocket::connect_via_relay(relay, info.session_id, Role::B, &info.auth_secret)
         .await
         .unwrap();
     connect_on(magic, SYNTHETIC_PEER_ADDR, info.id_fingerprint)

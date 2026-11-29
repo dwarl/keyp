@@ -6,6 +6,42 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-29
+
+### Compatibility
+- 0.4.1 and 0.4.0 still transfer, but only via the relay; update both sides for a direct
+  connection. Keys, short codes and the protocol are unchanged.
+
+### Security
+- **Sealed direct-path addresses.** The candidate lists exchanged through the relay to set up a
+  direct connection are now encrypted end to end (ChaCha20-Poly1305, key derived from the per-send
+  secret), so the relay can neither read nor inject addresses. There is no plaintext fallback: a
+  0.4.0 peer's list is ignored and the transfer continues via the relay.
+- **Safer received names and files (C3).** Names containing bidirectional, zero-width or other
+  Unicode format characters are refused (the sender gets an error at send time); zero-width
+  joiners used in emoji and some scripts remain allowed. Received files (and, on macOS, folders)
+  are marked as downloaded from the internet (macOS quarantine, Windows Zone.Identifier), so the
+  OS applies its usual first-open checks.
+- **Fingerprint check before saving a contact (C4).** The full fingerprint is shown in groups
+  with "Does it match? [y/N]" before a contact is saved. `keyp identity show` prints the grouped
+  form, and every fingerprint input accepts it. A contact saved after a transfer uses the
+  fingerprint seen in that transfer.
+- **The app's file access is limited (C2).** keyp refuses to send its own config folder, or any
+  folder containing it (such as the home folder). Endpoints are validated as `host:port` in
+  `send`, `doctor` and the app's Settings and connection check (an optional `scheme://` prefix is
+  still accepted and ignored). The app now keeps all file paths in Rust (pickers and drag-drop);
+  the page never passes paths.
+
+### Added
+- The connection path is shown as Direct · LAN, Direct · Internet or Via relay (CLI:
+  `path: direct · LAN` and so on). The chosen address is logged at debug level.
+
+### Fixed
+- Direct connections on the same network now work with a VPN active: host candidates are
+  advertised from every IPv4 interface, so the VPN no longer hides the LAN address.
+- After a refused or busy send, the app keeps the file selection; it is cleared only for files
+  that were actually delivered.
+
 ## [0.4.0] - 2026-11-28
 
 ### Breaking
@@ -148,7 +184,10 @@ First tagged release: a working secure 1:1 peer-to-peer file transfer CLI.
   directed AEAD keys, server availability under hostile handshakes, bounded reads, atomic verified
   receive, private-key file permissions, and sanitized terminal output.
 
-[Unreleased]: https://github.com/dwarl/keyp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/dwarl/keyp/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/dwarl/keyp/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/dwarl/keyp/compare/v0.3.2...v0.4.0
+[0.3.2]: https://github.com/dwarl/keyp/compare/v0.3.0...v0.3.2
 [0.3.0]: https://github.com/dwarl/keyp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dwarl/keyp/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/dwarl/keyp/compare/v0.1.1...v0.1.2

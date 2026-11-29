@@ -11,10 +11,25 @@ fn keyp(config: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn show(config: &Path) -> String {
+/// The printed (grouped) form.
+fn show_grouped(config: &Path) -> String {
     let out = keyp(config, &["identity", "show"]);
     assert!(out.status.success());
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// The fingerprint as 64 hex chars, as stored on disk.
+fn show(config: &Path) -> String {
+    show_grouped(config).replace(' ', "")
+}
+
+#[test]
+fn show_prints_the_grouped_fingerprint() {
+    let a = tempfile::tempdir().unwrap();
+    let grouped = show_grouped(a.path());
+    assert_eq!(grouped.len(), 79);
+    assert_eq!(grouped.split(' ').count(), 16);
+    assert!(grouped.split(' ').all(|g| g.len() == 4));
 }
 
 fn path_str(p: &Path) -> &str {

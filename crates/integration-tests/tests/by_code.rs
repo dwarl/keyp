@@ -93,7 +93,7 @@ async fn file_transfers_by_code_through_relay_and_discovery() {
     let sender = Identity::generate().unwrap();
     let pin = sender.id_fingerprint();
     let session_id = [42u8; 16];
-    let magic_a = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A)
+    let magic_a = MagicSocket::connect_via_relay(relay_addr, session_id, Role::A, &[4u8; 32])
         .await
         .unwrap();
     let server = Server::bind_on(magic_a, &sender).unwrap();
@@ -124,9 +124,14 @@ async fn file_transfers_by_code_through_relay_and_discovery() {
     let received_path = tokio::time::timeout(Duration::from_secs(30), async move {
         let info = receiver_handshake(discovery_addr, &code).await.unwrap();
         let resolved_relay: SocketAddr = info.relay_addr.parse().unwrap();
-        let magic_b = MagicSocket::connect_via_relay(resolved_relay, info.session_id, Role::B)
-            .await
-            .unwrap();
+        let magic_b = MagicSocket::connect_via_relay(
+            resolved_relay,
+            info.session_id,
+            Role::B,
+            &info.auth_secret,
+        )
+        .await
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         let conn = connect_on(magic_b, SYNTHETIC_PEER_ADDR, info.id_fingerprint)
             .await

@@ -190,6 +190,9 @@ async fn unsafe_paths_reject_the_whole_offer() {
         "",
         "a\\b",
         "a\nb",
+        "invoice\u{202E}fdp.docm",
+        "dir\u{202E}x/a.txt",
+        "a\u{200B}b.txt",
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("out");

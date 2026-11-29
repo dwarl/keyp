@@ -101,7 +101,7 @@ keyp recv kp_…  --out ./downloads --yes
 The receiver verifies the sender's identity cryptographically against the key (strict pinning), and
 the file is BLAKE3-verified on arrival. The transfer starts over the relay (so it works behind any
 NAT) and transparently upgrades to a direct peer-to-peer path when the NATs allow it, falling back
-to the relay otherwise. `keyp` prints the current `path: relayed` / `path: direct` as it goes.
+to the relay otherwise. `keyp` prints the current `path: relayed` / `path: direct · LAN` / `path: direct · internet` as it goes.
 
 The receiver is authenticated too: the `kp_…` key carries a per-send secret (so it is longer than
 before), and the sender sends nothing until the receiver proves it. Keep the key private; both
