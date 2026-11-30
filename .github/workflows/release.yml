@@ -5,8 +5,9 @@ on:
     tags:
       - 'v*'
 
+# Read-only by default; only the jobs that create or upload to the release get `contents: write`.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,13 +15,16 @@ env:
   KEYP_BUILTIN_RELAY_URL: keyp.dwarl.com:7824
   KEYP_BUILTIN_DISCOVERY_URL: keyp.dwarl.com:8443
 
+# Supply-chain rules for this file:
+# - every action is pinned to a full commit SHA (Dependabot keeps the pins fresh);
+# - no cargo cache in release jobs (a poisoned cache must not reach signed builds);
+# - Apple signing secrets exist only in the macOS jobs (environment `release`) and only in the
+#   step that signs/notarizes, after everything has been compiled without them.
+
 jobs:
   build:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    env:
-      # Job-level so step `if:` can see it (secrets are not allowed in `if:`).
-      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -30,71 +34,24 @@ jobs:
           # oldest supported runner so the glibc version requirement stays broad.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
       - name: Build
-        run: cargo build --release -p keyp --target ${{ matrix.target }}
-
-      # macOS: sign with the Developer ID certificate and notarize, so Gatekeeper accepts the
-      # downloaded binary. Skipped (unsigned build) when the signing secrets are not configured.
-      - name: Sign and notarize (macOS)
-        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
-        shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-        run: |
-          set -euo pipefail
-          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -lut 3600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          # The Developer ID intermediate is not on the runner; without it the identity is invalid
-          # ("no identity found"). Import Apple's intermediates into the signing keychain.
-          for ca in DeveloperIDG2CA AppleWWDRCAG3; do
-            curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$RUNNER_TEMP/$ca.cer"
-            security import "$RUNNER_TEMP/$ca.cer" -k "$KEYCHAIN" || true
-          done
-          echo "Signing identities in the keychain:"
-          security find-identity -p codesigning "$KEYCHAIN" | sed 's/[0-9A-F]\{40\}/<sha1>/'
-          BIN="target/${{ matrix.target }}/release/keyp"
-          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
-          codesign --verify --strict --verbose=2 "$BIN"
-          echo "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/api_key.p8"
-          ditto -c -k --keepParent "$BIN" "$RUNNER_TEMP/keyp-notarize.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/keyp-notarize.zip" \
-            --key "$RUNNER_TEMP/api_key.p8" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
-            --wait --timeout 30m
-          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/api_key.p8"
+        run: cargo build --release --locked -p keyp --target ${{ matrix.target }}
 
       - name: Package (unix)
-        if: matrix.os != 'windows-latest'
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -107,7 +64,7 @@ jobs:
           ( cd dist && shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" )
 
       - name: Package (windows)
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME -replace '^v',''
@@ -121,7 +78,7 @@ jobs:
           [System.IO.File]::WriteAllText("dist/$name.zip.sha256", "$hash  $name.zip")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.target }}
           path: |
@@ -130,19 +87,114 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  # macOS CLI: same as `build`, plus Developer ID signing + notarization so Gatekeeper accepts the
+  # downloaded binary. Skipped (unsigned build) when the signing secrets are not configured.
+  build-macos:
+    name: build ${{ matrix.target }}
+    runs-on: macos-latest
+    environment: release
+    env:
+      # Job-level so step `if:` can see it (secrets are not allowed in `if:`).
+      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p keyp --target ${{ matrix.target }}
+
+      - name: Sign and notarize
+        if: env.HAS_APPLE_SIGNING == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          trap 'rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/api_key.p8"; security delete-keychain "$KEYCHAIN" 2>/dev/null || true' EXIT
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          # Word splitting is intended: the existing keychains become separate arguments.
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          # The Developer ID intermediate is not on the runner; without it the identity is invalid
+          # ("no identity found"). Import Apple's intermediates (hash-checked) into the keychain.
+          while read -r ca sha; do
+            curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$RUNNER_TEMP/$ca.cer"
+            echo "$sha  $RUNNER_TEMP/$ca.cer" | shasum -a 256 -c -
+            security import "$RUNNER_TEMP/$ca.cer" -k "$KEYCHAIN" || true
+          done <<'EOF'
+          DeveloperIDG2CA f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
+          AppleWWDRCAG3 dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f
+          EOF
+          echo "Signing identities in the keychain:"
+          security find-identity -p codesigning "$KEYCHAIN" | sed 's/[0-9A-F]\{40\}/<sha1>/'
+          BIN="target/${{ matrix.target }}/release/keyp"
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+          echo "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/api_key.p8"
+          ditto -c -k --keepParent "$BIN" "$RUNNER_TEMP/keyp-notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/keyp-notarize.zip" \
+            --key "$RUNNER_TEMP/api_key.p8" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
+            --wait --timeout 30m
+
+      - name: Package
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="keyp-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/${NAME}"
+          cp "target/${{ matrix.target }}/release/keyp" "dist/${NAME}/"
+          cp README.md CHANGELOG.md "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          # Standard `HASH  filename` format (bare filename) so `shasum -c` works for the user.
+          ( cd dist && shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" )
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
   release:
     name: publish release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
 
       - name: Publish to GitHub Releases
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
             dist/*.tar.gz
@@ -152,33 +204,32 @@ jobs:
           # Tags like v0.3.1-rc1 are test builds: publish them as pre-releases, never as Latest.
           prerelease: ${{ contains(github.ref_name, '-') }}
 
-  # Desktop app installers, attached to the release the job above created. macOS builds are
-  # signed and notarized when the APPLE_* secrets exist; Windows is unsigned (SmartScreen warns).
+  # Desktop app installers for Linux and Windows (unsigned; SmartScreen warns on Windows). Built
+  # with a read-only token and no signing secrets; `gui-release` attaches them to the release.
   gui:
     name: desktop app ${{ matrix.name }}
-    needs: release
     runs-on: ${{ matrix.os }}
-    env:
-      # Job-level so step `if:` can see it (secrets are not allowed in `if:`).
-      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    defaults:
+      run:
+        # bash on Windows too: PowerShell's npm.ps1 can swallow the `--` that separates
+        # `npm run` args from tauri/cargo args.
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macOS (universal)
-            os: macos-latest
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            args: --target universal-apple-darwin --bundles app,dmg
           - name: Linux
             os: ubuntu-22.04
-            rust_targets: ''
-            args: --bundles deb,appimage
+            slug: linux
+            bundles: deb,appimage
           - name: Windows
             os: windows-latest
-            rust_targets: ''
-            args: --bundles nsis
+            slug: windows
+            bundles: nsis
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Linux webview dependencies
         if: runner.os == 'Linux'
@@ -187,53 +238,152 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
         with:
-          targets: ${{ matrix.rust_targets }}
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: gui/src-tauri
-          key: ${{ matrix.os }}
+          toolchain: stable
 
       - name: Install frontend tooling
         working-directory: gui
         run: npm ci
 
-      - name: Install Apple intermediate certificates (macOS)
-        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
+      - name: Build
+        working-directory: gui
+        run: npm run tauri -- build --no-bundle -- --locked
+
+      - name: Bundle
+        working-directory: gui
+        run: npm run tauri -- bundle --bundles ${{ matrix.bundles }}
+
+      - name: Collect installers
         shell: bash
         run: |
-          # tauri-action imports the Developer ID certificate into its own keychain; the
-          # intermediate must be findable too, or codesign reports "no identity found".
-          for ca in DeveloperIDG2CA AppleWWDRCAG3; do
-            curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$RUNNER_TEMP/$ca.cer"
-            sudo security add-certificates -k /Library/Keychains/System.keychain "$RUNNER_TEMP/$ca.cer" || true
-          done
+          set -euo pipefail
+          shopt -s failglob
+          B=gui/src-tauri/target/release/bundle
+          mkdir -p gui-dist
+          if [ "$RUNNER_OS" = Linux ]; then
+            cp "$B"/deb/*.deb "$B"/appimage/*.AppImage gui-dist/
+          else
+            cp "$B"/nsis/*-setup.exe gui-dist/
+          fi
+          ls -l gui-dist
 
-      - name: Write the App Store Connect API key (macOS)
-        if: runner.os == 'macOS' && env.HAS_APPLE_SIGNING == 'true'
+      - name: Upload installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gui-${{ matrix.slug }}
+          path: gui-dist/*
+          if-no-files-found: error
+
+  # macOS desktop app (universal). Compiled without any secret; only the bundle step that signs
+  # and notarizes the .app/.dmg sees the APPLE_* secrets. Unsigned when they are not configured.
+  gui-macos:
+    name: desktop app macOS (universal)
+    runs-on: macos-latest
+    environment: release
+    env:
+      # Job-level so step `if:` can see it (secrets are not allowed in `if:`).
+      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install frontend tooling
+        working-directory: gui
+        run: npm ci
+
+      - name: Build
+        working-directory: gui
+        run: npm run tauri -- build --target universal-apple-darwin --no-bundle -- --locked
+
+      - name: Install Apple intermediate certificates
+        if: env.HAS_APPLE_SIGNING == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Tauri imports the Developer ID certificate into its own keychain; the intermediate
+          # must be findable too, or codesign reports "no identity found".
+          while read -r ca sha; do
+            curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$RUNNER_TEMP/$ca.cer"
+            echo "$sha  $RUNNER_TEMP/$ca.cer" | shasum -a 256 -c -
+            sudo security add-certificates -k /Library/Keychains/System.keychain "$RUNNER_TEMP/$ca.cer" || true
+          done <<'EOF'
+          DeveloperIDG2CA f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
+          AppleWWDRCAG3 dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f
+          EOF
+
+      - name: Bundle (unsigned)
+        if: env.HAS_APPLE_SIGNING != 'true'
+        working-directory: gui
+        run: npm run tauri -- bundle --target universal-apple-darwin --bundles app,dmg
+
+      - name: Bundle, sign and notarize
+        if: env.HAS_APPLE_SIGNING == 'true'
+        working-directory: gui
         shell: bash
         env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
-          echo "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/api_key.p8"
-          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/api_key.p8" >> "$GITHUB_ENV"
+          set -euo pipefail
+          # The .p8 path is exported for this step only (never via $GITHUB_ENV).
+          export APPLE_API_KEY_PATH="$RUNNER_TEMP/api_key.p8"
+          trap 'rm -f "$APPLE_API_KEY_PATH"' EXIT
+          echo "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH"
+          npm run tauri -- bundle --target universal-apple-darwin --bundles app,dmg
 
-      - name: Build and attach installers
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Tauri signs + notarizes the .app/.dmg when these are set (macOS runner only).
-          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
-          APPLE_API_KEY: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
-          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
+      - name: Collect installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s failglob
+          B=gui/src-tauri/target/universal-apple-darwin/release/bundle
+          mkdir -p gui-dist
+          cp "$B"/dmg/*.dmg gui-dist/
+          # The .app is a directory; ship it as a tarball (same name tauri-action used).
+          tar czf gui-dist/keyp_universal.app.tar.gz -C "$B/macos" keyp.app
+          ls -l gui-dist
+
+      - name: Upload installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          projectPath: gui
-          tagName: ${{ github.ref_name }}
-          releaseName: ${{ github.ref_name }}
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          args: ${{ matrix.args }}
+          name: gui-macos
+          path: gui-dist/*
+          if-no-files-found: error
+
+  # Attaches the desktop installers to the release created by `release`. The only GUI job with a
+  # write token, and it runs no build code. Runs even if one platform failed, so the rest ship.
+  gui-release:
+    name: attach desktop installers
+    needs: [release, gui, gui-macos]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: gui-*
+          path: gui-dist
+          merge-multiple: true
+
+      - name: Upload installers to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s failglob
+          ls -l gui-dist
+          gh release upload "$GITHUB_REF_NAME" gui-dist/* --clobber -R "$GITHUB_REPOSITORY"
