@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use keyp_cli::config::{validate_endpoint, Config, ShareIdentity, TrustMode};
+use keyp_cli::config::{
+    builtin, validate_endpoint, Config, ShareIdentity, TrustMode, BUILTIN_DISCOVERY_URL,
+    BUILTIN_RELAY_URL,
+};
 use keyp_cli::contact;
 use keyp_cli::display_safe;
 use keyp_cli::session::{self, PathKind, SessionError, TransferEvent};
@@ -986,8 +989,11 @@ struct SettingsView {
     settings: Settings,
     /// A `KEYP_*` variable overrides what is saved.
     env_override: bool,
-    /// Both endpoints are known, from the environment or the file.
+    /// Both endpoints are known, from the environment, the file or the built-in defaults.
     ready: bool,
+    /// Defaults baked into this build, used when a field is left blank ("" when none).
+    builtin_relay: &'static str,
+    builtin_discovery: &'static str,
     fingerprint: String,
     download_dir: String,
 }
@@ -1052,6 +1058,8 @@ fn get_settings() -> Result<SettingsView> {
         settings: Settings::from_file(&config),
         env_override: env_set("KEYP_RELAY_URL") || env_set("KEYP_DISCOVERY_URL"),
         ready: ready(config.relay_url()) && ready(config.discovery_url()),
+        builtin_relay: builtin(BUILTIN_RELAY_URL).unwrap_or_default(),
+        builtin_discovery: builtin(BUILTIN_DISCOVERY_URL).unwrap_or_default(),
         fingerprint: keyp_cli::identity_store::load_or_generate()?.fingerprint(),
         download_dir: download_dir().display().to_string(),
     })

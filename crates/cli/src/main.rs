@@ -341,11 +341,17 @@ fn run_config(action: ConfigAction) -> std::result::Result<(), CliError> {
         path.display(),
         if path.exists() { "exists" } else { "absent" }
     );
-    print_endpoint("relay_url", "KEYP_RELAY_URL", config.relay_url.as_deref());
+    print_endpoint(
+        "relay_url",
+        "KEYP_RELAY_URL",
+        config.relay_url.as_deref(),
+        keyp_cli::config::BUILTIN_RELAY_URL,
+    );
     print_endpoint(
         "discovery_url",
         "KEYP_DISCOVERY_URL",
         config.discovery_url.as_deref(),
+        keyp_cli::config::BUILTIN_DISCOVERY_URL,
     );
     println!("trust_mode:    {:?}", config.trust_mode);
     println!("share_identity: {:?}", config.share_identity);
@@ -353,12 +359,18 @@ fn run_config(action: ConfigAction) -> std::result::Result<(), CliError> {
 }
 
 /// Print an endpoint line tagging where the effective value came from.
-fn print_endpoint(field: &str, env_name: &str, config_value: Option<&str>) {
+fn print_endpoint(
+    field: &str,
+    env_name: &str,
+    config_value: Option<&str>,
+    builtin: Option<&'static str>,
+) {
     match std::env::var(env_name).ok().filter(|s| !s.is_empty()) {
         Some(v) => println!("{field}: {} (from env {env_name})", display_safe(&v)),
-        None => match config_value {
-            Some(v) => println!("{field}: {} (from config.toml)", display_safe(v)),
-            None => println!("{field}: (unset)"),
+        None => match (config_value, keyp_cli::config::builtin(builtin)) {
+            (Some(v), _) => println!("{field}: {} (from config.toml)", display_safe(v)),
+            (None, Some(v)) => println!("{field}: {v} (built-in)"),
+            (None, None) => println!("{field}: (unset)"),
         },
     }
 }

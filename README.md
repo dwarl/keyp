@@ -8,19 +8,41 @@ The goal: you run `keyp send <path>`, share the printed key, and the other side 
 Built from scratch in Rust on QUIC (`quinn`) with our own discovery server, relay server, NAT hole
 punching, and file protocol. No `iroh`/`sendme` dependency.
 
-## Status
+## Status: public beta
 
-Working and released (see [Releases](https://github.com/dwarl/keyp/releases) and
-[`CHANGELOG.md`](CHANGELOG.md)):
+keyp is in **public beta**. It works and is released (see
+[Releases](https://github.com/dwarl/keyp/releases) and [`CHANGELOG.md`](CHANGELOG.md)), but
+expect rough edges, and expect breaking protocol changes between minor versions: both sides
+need the same minor version (currently 0.5).
 
+- Desktop app (macOS, Windows, Linux) and the `keyp` command-line tool
 - Transfer by `kp_…` key or short code, end-to-end encrypted, BLAKE3-verified
+- Files and folders, resume of interrupted transfers, contacts
 - Own discovery + relay servers, NAT hole punching with relay fallback
-- Progress bar, typed exit codes, `config.toml`, trust store, `keyp doctor`, logging
 
-Not yet released: folder and multi-file transfer, resume of interrupted transfers (see the
-changelog).
+**Hosted servers.** Release builds use ours by default during the beta, so there is nothing to
+set up. A build from source has no default: set them yourself.
+
+| Setting | Value |
+|---------|-------|
+| Relay (`KEYP_RELAY_URL` / `relay_url`) | `keyp.dwarl.com:7824` |
+| Discovery (`KEYP_DISCOVERY_URL` / `discovery_url`) | `keyp.dwarl.com:8443` |
+
+The hosted relay is free during the beta. It may become paid later. Your own relay is always
+free: see [`deploy/README.md`](deploy/README.md). The servers never see file contents (transfers
+are end-to-end encrypted) and keep no logs of addresses or keys.
+
+Found a bug? Please [open an issue](https://github.com/dwarl/keyp/issues).
 
 ## Install
+
+### Desktop app
+
+Download from the [Releases page](https://github.com/dwarl/keyp/releases): `.dmg` for macOS
+(signed and notarized, universal), `-setup.exe` for Windows, `.AppImage` or `.deb` for Linux.
+To use your own servers, enter them in the app's settings.
+
+### Command-line tool
 
 ### Prebuilt binary
 
@@ -54,8 +76,11 @@ cargo install --path crates/cli
 
 ### Configuring endpoints
 
-`keyp` needs a relay and a discovery server. Set them via environment variables
-(`KEYP_RELAY_URL`, `KEYP_DISCOVERY_URL`) or a `config.toml` (env wins over the file). Run
+`keyp` needs a relay and a discovery server. Release builds default to the hosted beta servers.
+To use others, set environment variables (`KEYP_RELAY_URL`, `KEYP_DISCOVERY_URL`) or a
+`config.toml`: env wins over the file, and the file wins over the built-in default. A build of
+your own gets a default from `KEYP_BUILTIN_RELAY_URL` / `KEYP_BUILTIN_DISCOVERY_URL` at compile
+time, if set. Run
 `keyp config show` to see the effective values and their source, and `keyp doctor` to check
 connectivity. See [`deploy/README.md`](deploy/README.md) to run your own servers.
 
@@ -194,4 +219,5 @@ keyp recv --connect 203.0.113.10:4242 --out ./downloads   # receiver
 
 ## License
 
-Dual-licensed under either of MIT or Apache-2.0, at your option.
+Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option.

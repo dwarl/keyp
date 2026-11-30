@@ -10,6 +10,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Default servers baked into release builds (used when env and config.toml leave them unset).
+  KEYP_BUILTIN_RELAY_URL: keyp.dwarl.com:7824
+  KEYP_BUILTIN_DISCOVERY_URL: keyp.dwarl.com:8443
 
 jobs:
   build:

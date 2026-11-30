@@ -48,45 +48,65 @@ impl Config {
         }
     }
 
-    /// The discovery endpoint URL: `KEYP_DISCOVERY_URL` env, else `discovery_url`, else error.
+    /// The discovery endpoint URL: `KEYP_DISCOVERY_URL` env, else `discovery_url`, else the
+    /// built-in default, else error.
     pub fn discovery_url(&self) -> Result<String> {
         resolve_endpoint(
             "KEYP_DISCOVERY_URL",
             std::env::var("KEYP_DISCOVERY_URL").ok(),
             self.discovery_url.clone(),
+            BUILTIN_DISCOVERY_URL,
             "discovery_url",
         )
     }
 
-    /// The relay endpoint URL: `KEYP_RELAY_URL` env, else `relay_url`, else error.
+    /// The relay endpoint URL: `KEYP_RELAY_URL` env, else `relay_url`, else the built-in
+    /// default, else error.
     pub fn relay_url(&self) -> Result<String> {
         resolve_endpoint(
             "KEYP_RELAY_URL",
             std::env::var("KEYP_RELAY_URL").ok(),
             self.relay_url.clone(),
+            BUILTIN_RELAY_URL,
             "relay_url",
         )
     }
 }
 
-/// Resolve an endpoint: the env var wins, else the config value, else a clear error. Any
-/// `scheme://` prefix is stripped so everything downstream sees one canonical `host:port`.
-/// `field_name` is the config.toml key, used only in the error message.
+/// Default endpoints baked in at build time from `KEYP_BUILTIN_RELAY_URL` /
+/// `KEYP_BUILTIN_DISCOVERY_URL` (the release workflow sets them); `None` in a plain source build.
+pub const BUILTIN_RELAY_URL: Option<&str> = option_env!("KEYP_BUILTIN_RELAY_URL");
+pub const BUILTIN_DISCOVERY_URL: Option<&str> = option_env!("KEYP_BUILTIN_DISCOVERY_URL");
+
+/// A built-in default, treating an empty build variable as unset.
+pub fn builtin(value: Option<&'static str>) -> Option<&'static str> {
+    value.filter(|s| !s.is_empty())
+}
+
+/// Resolve an endpoint: the env var wins, else the config value, else the built-in default, else
+/// a clear error. Any `scheme://` prefix is stripped so everything downstream sees one canonical
+/// `host:port`. `field_name` is the config.toml key, used only in error messages.
 fn resolve_endpoint(
     env_name: &str,
     env_value: Option<String>,
     config_value: Option<String>,
+    builtin_value: Option<&str>,
     field_name: &str,
 ) -> Result<String> {
     if let Some(value) = env_value.filter(|s| !s.is_empty()) {
         validate_endpoint(&value).map_err(|e| anyhow::anyhow!("{env_name}: {e}"))?;
         return Ok(strip_scheme(&value).to_string());
     }
-    let value = config_value.with_context(|| {
+    if let Some(value) = config_value {
+        validate_endpoint(&value)
+            .map_err(|e| anyhow::anyhow!("{field_name} in config.toml: {e}"))?;
+        return Ok(strip_scheme(&value).to_string());
+    }
+    let value = builtin_value.filter(|s| !s.is_empty()).with_context(|| {
         format!("{env_name} not set (set {env_name} or {field_name} in config.toml)")
     })?;
-    validate_endpoint(&value).map_err(|e| anyhow::anyhow!("{field_name} in config.toml: {e}"))?;
-    Ok(strip_scheme(&value).to_string())
+    validate_endpoint(value).map_err(|e| anyhow::anyhow!("built-in {field_name}: {e}"))?;
+    Ok(strip_scheme(value).to_string())
 }
 
 /// Drop an optional leading `scheme://` (letters, digits, `+`, `-`, `.`), as `resolve` does.
@@ -206,22 +226,49 @@ mod tests {
 
     #[test]
     fn env_overrides_config() {
-        let r = resolve_endpoint("X", Some("e:1".into()), Some("c:2".into()), "x").unwrap();
+        let r = resolve_endpoint("X", Some("e:1".into()), Some("c:2".into()), None, "x").unwrap();
         assert_eq!(r, "e:1");
     }
     #[test]
     fn config_used_when_env_absent() {
-        let r = resolve_endpoint("X", None, Some("c:2".into()), "x").unwrap();
+        let r = resolve_endpoint("X", None, Some("c:2".into()), None, "x").unwrap();
         assert_eq!(r, "c:2");
     }
     #[test]
     fn empty_env_falls_back_to_config() {
-        let r = resolve_endpoint("X", Some(String::new()), Some("c:2".into()), "x").unwrap();
+        let r = resolve_endpoint("X", Some(String::new()), Some("c:2".into()), None, "x").unwrap();
         assert_eq!(r, "c:2");
     }
     #[test]
     fn neither_is_error() {
-        assert!(resolve_endpoint("X", None, None, "x").is_err());
+        assert!(resolve_endpoint("X", None, None, None, "x").is_err());
+    }
+    #[test]
+    fn builtin_used_only_when_env_and_config_are_absent() {
+        let b = Some("b:3");
+        assert_eq!(resolve_endpoint("X", None, None, b, "x").unwrap(), "b:3");
+        let r = resolve_endpoint("X", None, Some("c:2".into()), b, "x").unwrap();
+        assert_eq!(r, "c:2");
+        let r = resolve_endpoint("X", Some("e:1".into()), Some("c:2".into()), b, "x").unwrap();
+        assert_eq!(r, "e:1");
+    }
+    #[test]
+    fn empty_builtin_counts_as_absent() {
+        assert!(resolve_endpoint("X", None, None, Some(""), "x").is_err());
+    }
+    #[test]
+    fn bad_builtin_is_named_in_the_error() {
+        let e = resolve_endpoint("X", None, None, Some("nope"), "x").unwrap_err();
+        assert!(e.to_string().starts_with("built-in x:"), "{e}");
+    }
+    #[test]
+    fn builtin_constants_are_valid_when_set() {
+        for b in [BUILTIN_RELAY_URL, BUILTIN_DISCOVERY_URL]
+            .into_iter()
+            .flatten()
+        {
+            assert!(b.is_empty() || validate_endpoint(b).is_ok(), "{b}");
+        }
     }
 
     #[test]
@@ -254,10 +301,10 @@ mod tests {
     #[test]
     fn scheme_prefix_is_stripped_from_env_and_config_values() {
         let from_env =
-            resolve_endpoint("KEYP_X", Some("quic://h:1".into()), None, "x_url").unwrap();
+            resolve_endpoint("KEYP_X", Some("quic://h:1".into()), None, None, "x_url").unwrap();
         assert_eq!(from_env, "h:1");
         let from_file =
-            resolve_endpoint("KEYP_X", None, Some("http://h:2".into()), "x_url").unwrap();
+            resolve_endpoint("KEYP_X", None, Some("http://h:2".into()), None, "x_url").unwrap();
         assert_eq!(from_file, "h:2");
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "relay_url = \"quic://h:3\"\n");
@@ -269,9 +316,9 @@ mod tests {
 
     #[test]
     fn resolve_rejects_bad_endpoint_naming_source() {
-        let e = resolve_endpoint("KEYP_X", Some("x:1/p".into()), None, "x_url").unwrap_err();
+        let e = resolve_endpoint("KEYP_X", Some("x:1/p".into()), None, None, "x_url").unwrap_err();
         assert!(e.to_string().starts_with("KEYP_X:"), "{e}");
-        let e = resolve_endpoint("KEYP_X", None, Some("nope".into()), "x_url").unwrap_err();
+        let e = resolve_endpoint("KEYP_X", None, Some("nope".into()), None, "x_url").unwrap_err();
         assert!(e.to_string().starts_with("x_url in config.toml:"), "{e}");
     }
 }

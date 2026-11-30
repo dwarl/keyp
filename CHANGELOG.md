@@ -6,6 +6,16 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-30
+
+### Added
+- **Works out of the box.** Release builds (desktop app and `keyp`) come with the hosted beta
+  servers (`keyp.dwarl.com`) as defaults, so there is nothing to configure. Environment
+  variables and `config.toml` / the app's settings still win; a build from source has no
+  defaults. `keyp config show`, `keyp doctor` and the app's settings show `built-in` when the
+  default is in use.
+- Public beta README, MIT and Apache-2.0 license files.
+
 ## [0.5.0] - 2026-11-29
 
 ### Breaking

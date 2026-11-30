@@ -85,27 +85,31 @@ impl Report {
     }
 }
 
-/// Resolve an endpoint the way `keyp send`/`recv` do — env var wins, else `config.toml`, else a
-/// failed check. Pure (the env value is passed in) so it is unit-testable; the detail records the
-/// source so the output is self-explanatory.
+/// Resolve an endpoint the way `keyp send`/`recv` do — env var wins, else `config.toml`, else the
+/// built-in default, else a failed check. Pure (the values are passed in) so it is unit-testable;
+/// the detail records the source so the output is self-explanatory.
 fn check_endpoint(
     label: &'static str,
     env_name: &str,
     env_value: Option<String>,
     config_value: Option<String>,
+    builtin_value: Option<&str>,
     source: &str,
 ) -> (Check, Option<String>) {
-    let (v, origin) = match env_value.filter(|s| !s.is_empty()) {
-        Some(v) => (v, format!("env {env_name}")),
-        None => match config_value.filter(|s| !s.is_empty()) {
-            Some(v) => (v, source.to_string()),
-            None => {
-                return (
-                    Check::fail(label, format!("not set ({env_name} or {source})")),
-                    None,
-                )
-            }
-        },
+    let env_value = env_value.filter(|s| !s.is_empty());
+    let config_value = config_value.filter(|s| !s.is_empty());
+    let builtin_value = builtin_value.filter(|s| !s.is_empty());
+    let (v, origin) = if let Some(v) = env_value {
+        (v, format!("env {env_name}"))
+    } else if let Some(v) = config_value {
+        (v, source.to_string())
+    } else if let Some(v) = builtin_value {
+        (v.to_string(), "built-in".to_string())
+    } else {
+        return (
+            Check::fail(label, format!("not set ({env_name} or {source})")),
+            None,
+        );
     };
     if let Err(e) = crate::config::validate_endpoint(&v) {
         return (Check::fail(label, format!("{origin}: {e}")), None);
@@ -277,6 +281,7 @@ async fn endpoint_checks(
         "KEYP_DISCOVERY_URL",
         env("KEYP_DISCOVERY_URL"),
         config.discovery_url,
+        crate::config::BUILTIN_DISCOVERY_URL,
         source,
     );
     report.checks.push(disc_check);
@@ -285,6 +290,7 @@ async fn endpoint_checks(
         "KEYP_RELAY_URL",
         env("KEYP_RELAY_URL"),
         config.relay_url,
+        crate::config::BUILTIN_RELAY_URL,
         source,
     );
     report.checks.push(relay_check);
@@ -386,6 +392,7 @@ mod tests {
             "X",
             Some("e:1".into()),
             Some("c:2".into()),
+            None,
             "config.toml",
         );
         assert_eq!(c.status, Status::Ok);
@@ -395,7 +402,7 @@ mod tests {
 
     #[test]
     fn check_endpoint_falls_back_to_config() {
-        let (c, v) = check_endpoint("ep", "X", None, Some("c:2".into()), "config.toml");
+        let (c, v) = check_endpoint("ep", "X", None, Some("c:2".into()), None, "config.toml");
         assert_eq!(c.status, Status::Ok);
         assert!(c.detail.contains("config.toml"));
         assert_eq!(v.as_deref(), Some("c:2"));
@@ -403,29 +410,51 @@ mod tests {
 
     #[test]
     fn check_endpoint_empty_env_falls_back_to_config() {
-        let (_, v) = check_endpoint("ep", "X", Some(String::new()), Some("c:2".into()), "x");
+        let (_, v) = check_endpoint(
+            "ep",
+            "X",
+            Some(String::new()),
+            Some("c:2".into()),
+            None,
+            "x",
+        );
         assert_eq!(v.as_deref(), Some("c:2"));
     }
 
     #[test]
     fn check_endpoint_malformed_fails_and_skips_probes() {
-        let (c, v) = check_endpoint("ep", "X", Some("x/p".into()), None, "config.toml");
+        let (c, v) = check_endpoint("ep", "X", Some("x/p".into()), None, None, "config.toml");
         assert!(matches!(&c.status, Status::Fail(m) if m.starts_with("env X:")));
         assert!(v.is_none());
-        let (c, v) = check_endpoint("ep", "X", None, Some("nope".into()), "config.toml");
+        let (c, v) = check_endpoint("ep", "X", None, Some("nope".into()), None, "config.toml");
         assert!(matches!(&c.status, Status::Fail(m) if m.starts_with("config.toml:")));
         assert!(v.is_none());
     }
 
     #[test]
     fn check_endpoint_neither_fails() {
-        let (c, v) = check_endpoint("ep", "X", None, None, "x");
+        let (c, v) = check_endpoint("ep", "X", None, None, None, "x");
         assert!(matches!(c.status, Status::Fail(_)));
         assert!(v.is_none());
-        let (c, _) = check_endpoint("ep", "X", None, Some(String::new()), "x");
+        let (c, _) = check_endpoint("ep", "X", None, Some(String::new()), None, "x");
         assert!(
             matches!(c.status, Status::Fail(_)),
             "an empty value is unset"
+        );
+    }
+
+    #[test]
+    fn check_endpoint_uses_builtin_last_and_names_it() {
+        let (c, v) = check_endpoint("ep", "X", None, None, Some("b:3"), "config.toml");
+        assert_eq!(c.status, Status::Ok);
+        assert_eq!(c.detail, "b:3 (built-in)");
+        assert_eq!(v.as_deref(), Some("b:3"));
+        let (_, v) = check_endpoint("ep", "X", None, Some("c:2".into()), Some("b:3"), "x");
+        assert_eq!(v.as_deref(), Some("c:2"));
+        let (c, _) = check_endpoint("ep", "X", None, None, Some(""), "x");
+        assert!(
+            matches!(c.status, Status::Fail(_)),
+            "an empty built-in is unset"
         );
     }
 

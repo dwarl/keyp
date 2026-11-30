@@ -1070,7 +1070,14 @@ function viewSettings() {
       state.settingsBanner && h('div', { class: 'banner' }, 'Set your keyp server to start sending and receiving.'),
       state.settingsError && h('div', { class: 'note error' }, state.settingsError),
       h('div', { class: 'section-title' }, 'Server'),
-      h('div', { class: 'card' }, field('Relay', 'relayUrl', 'host:7824'), field('Discovery', 'discoveryUrl', 'host:8443')),
+      h(
+        'div',
+        { class: 'card' },
+        field('Relay', 'relayUrl', view.builtinRelay || 'host:7824'),
+        field('Discovery', 'discoveryUrl', view.builtinDiscovery || 'host:8443'),
+      ),
+      (view.builtinRelay || view.builtinDiscovery) &&
+        h('div', { class: 'note' }, 'Leave a field blank to use the built-in keyp server shown in it.'),
       view.envOverride && h('div', { class: 'note' }, 'KEYP_RELAY_URL / KEYP_DISCOVERY_URL are set and take precedence.'),
       state.checks &&
         h(
