@@ -11,7 +11,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use keyp_magicsock::DatagramSocket;
 use keyp_relay_server::Relay;
@@ -107,11 +107,15 @@ impl RelayNode {
 
 impl Node for RelayNode {
     fn deliver(&self, net: &VirtualNet, src: SocketAddr, _dst: SocketAddr, payload: Vec<u8>) {
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let action = self
             .relay
             .lock()
             .unwrap()
-            .handle(src, &payload, Instant::now());
+            .handle(src, &payload, Instant::now(), unix_secs);
         if let keyp_relay_server::Action::Forward { to, bytes } = action {
             net.send(self.public, to, bytes);
         }

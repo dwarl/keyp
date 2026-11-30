@@ -27,6 +27,8 @@ pub enum InboundSignal {
     Ping { from: SocketAddr, body: Vec<u8> },
     /// A direct-path connectivity-check response from `from` (`body` is a postcard `Probe`).
     Pong { from: SocketAddr, body: Vec<u8> },
+    /// The peer was evicted: forget its candidates and pairs so a new peer can pair.
+    Reset,
 }
 
 /// Shared ICE state. Read by tests/path logic; written by the ICE task.
@@ -241,6 +243,12 @@ pub async fn run_ice(
                             let actions = engine.on_pong(from, probe, now);
                             run_actions(&socket, &active_direct, actions).await;
                         }
+                    }
+                    InboundSignal::Reset => {
+                        // An empty remote list also makes the next peer's list trigger ours.
+                        state.lock().expect("ice state mutex poisoned").remote.clear();
+                        engine = CheckEngine::new(controlling, now, random_txid_seed());
+                        run_action(&socket, &active_direct, Action::SetActiveDirect(None)).await;
                     }
                 }
             }

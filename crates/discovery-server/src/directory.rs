@@ -3,17 +3,23 @@
 //! Time is injected as `now_unix` (seconds) so the logic is unit-testable.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use keyp_wire::discovery::{
     record_signing_bytes, unpublish_signing_bytes, DiscoveryRequest, DiscoveryResponse,
     SignedRecord,
 };
+use keyp_wire::net::prefix;
+
+use crate::limits::{RateLimiter, MAX_KEYS, PUBLISH_PER_MIN};
 
 pub const MAX_RECORDS: usize = 50_000;
 pub const MAX_PER_IDENTITY: usize = 10;
 /// Ten-minute records plus the allowed clock skew.
 pub const MAX_TTL_SECS: u64 = 600 + FRESHNESS_SECS;
 pub const FRESHNESS_SECS: u64 = 60;
+/// Longest accepted `relay_addr` (a DNS name plus port).
+const MAX_RELAY_ADDR_BYTES: usize = 255;
 
 type Key = ([u8; 32], [u8; 16]);
 
@@ -24,6 +30,7 @@ pub struct Directory {
     max_per_identity: usize,
     max_ttl: u64,
     freshness: u64,
+    publish_limit: RateLimiter,
 }
 
 impl Default for Directory {
@@ -34,6 +41,7 @@ impl Default for Directory {
             max_per_identity: MAX_PER_IDENTITY,
             max_ttl: MAX_TTL_SECS,
             freshness: FRESHNESS_SECS,
+            publish_limit: RateLimiter::new(PUBLISH_PER_MIN, MAX_KEYS),
         }
     }
 }
@@ -41,6 +49,21 @@ impl Default for Directory {
 impl Directory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Like [`Directory::handle`], but Publish is first charged to the sender's network budget.
+    pub fn handle_from(
+        &mut self,
+        request: DiscoveryRequest,
+        now_unix: u64,
+        remote_ip: IpAddr,
+    ) -> DiscoveryResponse {
+        if matches!(request, DiscoveryRequest::Publish { .. })
+            && !self.publish_limit.check(prefix(remote_ip), now_unix)
+        {
+            return error("rate limited");
+        }
+        self.handle(request, now_unix)
     }
 
     pub fn handle(&mut self, request: DiscoveryRequest, now_unix: u64) -> DiscoveryResponse {
@@ -60,6 +83,9 @@ impl Directory {
 
     fn publish(&mut self, signed: SignedRecord, now_unix: u64) -> DiscoveryResponse {
         let record = &signed.record;
+        if !valid_relay_addr(&record.relay_addr) {
+            return error("relay_addr must be host:port (at most 255 bytes)");
+        }
         if !keyp_identity::verify_signature(
             &signed.signing_key,
             &record_signing_bytes(record),
@@ -150,6 +176,21 @@ fn error(message: &str) -> DiscoveryResponse {
     }
 }
 
+/// A plain `host:port` shape check (numeric port 1-65535, no whitespace or URL syntax).
+fn valid_relay_addr(s: &str) -> bool {
+    if s.len() > MAX_RELAY_ADDR_BYTES
+        || s.contains(|c: char| c.is_whitespace() || "/?#@".contains(c))
+    {
+        return false;
+    }
+    let Some((host, port)) = s.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +215,132 @@ mod tests {
             record,
             signing_key: id.verifying_key(),
             sig,
+        }
+    }
+
+    fn signed_with_addr(id: &Identity, relay_addr: &str) -> SignedRecord {
+        let mut rec = signed(id, [1u8; 16], 1_000, 1_300);
+        rec.record.relay_addr = relay_addr.to_string();
+        rec.sig = id.sign(&record_signing_bytes(&rec.record)).unwrap();
+        rec
+    }
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn relay_addr_too_long_rejected() {
+        let mut d = Directory::new();
+        let id = Identity::generate().unwrap();
+        let ok = format!("{}:1", "a".repeat(253));
+        let long = format!("{}:1", "a".repeat(254));
+        assert_eq!(ok.len(), 255);
+        assert_eq!(long.len(), 256);
+        assert_eq!(
+            d.handle(
+                DiscoveryRequest::Publish {
+                    record: signed_with_addr(&id, &ok)
+                },
+                1_000
+            ),
+            DiscoveryResponse::PublishOk
+        );
+        assert!(matches!(
+            d.handle(
+                DiscoveryRequest::Publish {
+                    record: signed_with_addr(&id, &long)
+                },
+                1_000
+            ),
+            DiscoveryResponse::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn relay_addr_not_host_port_rejected() {
+        let mut d = Directory::new();
+        let id = Identity::generate().unwrap();
+        for bad in [
+            "nocolon", "x:0", "x:y", ":1", "a b:1", "x:70000", "h:1/p", "",
+        ] {
+            assert!(
+                matches!(
+                    d.handle(
+                        DiscoveryRequest::Publish {
+                            record: signed_with_addr(&id, bad)
+                        },
+                        1_000
+                    ),
+                    DiscoveryResponse::Error { .. }
+                ),
+                "{bad}"
+            );
+        }
+        for good in ["relay.example.com:7824", "1.2.3.4:1", "[::1]:7000"] {
+            assert_eq!(
+                d.handle(
+                    DiscoveryRequest::Publish {
+                        record: signed_with_addr(&id, good)
+                    },
+                    1_000
+                ),
+                DiscoveryResponse::PublishOk,
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limited_returns_clear_error() {
+        let mut d = Directory::new();
+        let id = Identity::generate().unwrap();
+        let publish = |d: &mut Directory, from: &str, now: u64| {
+            d.handle_from(
+                DiscoveryRequest::Publish {
+                    record: signed(&id, [1u8; 16], now, now + 300),
+                },
+                now,
+                ip(from),
+            )
+        };
+        for _ in 0..30 {
+            assert_eq!(
+                publish(&mut d, "203.0.113.1", 1_000),
+                DiscoveryResponse::PublishOk
+            );
+        }
+        assert_eq!(
+            publish(&mut d, "203.0.113.77", 1_000),
+            DiscoveryResponse::Error {
+                message: "rate limited".to_string()
+            }
+        );
+        assert_eq!(
+            publish(&mut d, "203.0.114.1", 1_000),
+            DiscoveryResponse::PublishOk
+        );
+        assert_eq!(
+            publish(&mut d, "203.0.113.1", 1_060),
+            DiscoveryResponse::PublishOk
+        );
+    }
+
+    #[test]
+    fn resolve_is_not_rate_limited() {
+        let mut d = Directory::new();
+        for _ in 0..100 {
+            assert_eq!(
+                d.handle_from(
+                    DiscoveryRequest::Resolve {
+                        id_fingerprint: [9u8; 32],
+                        session_id: [9u8; 16]
+                    },
+                    0,
+                    ip("203.0.113.1")
+                ),
+                DiscoveryResponse::NotFound
+            );
         }
     }
 

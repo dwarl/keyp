@@ -22,6 +22,7 @@ if-addrs.workspace = true
 [dev-dependencies]
 keyp-transport = { path = "../transport" }
 keyp-identity = { path = "../identity" }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

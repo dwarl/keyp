@@ -489,3 +489,40 @@ async fn a_direct_receiver_never_shares() {
     }
     assert_eq!(recipient(&seen), Some(None));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_works_with_scheme_prefixed_endpoints() {
+    let plain = servers().await;
+    let config = Config {
+        relay_url: plain.relay_url.as_ref().map(|u| format!("quic://{u}")),
+        discovery_url: plain.discovery_url.as_ref().map(|u| format!("http://{u}")),
+        ..Config::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = small_source(&dir).await;
+    let (tx, mut events) = unbounded_channel();
+    let sender_config = Config {
+        relay_url: config.relay_url.clone(),
+        discovery_url: config.discovery_url.clone(),
+        ..Config::default()
+    };
+    let sender =
+        tokio::spawn(async move { session::send_by_key(&source, &sender_config, tx).await });
+    let key = next_code(&mut events).await;
+    let info = session::locate_by_key(&key, &config).await.unwrap();
+    assert_eq!(Some(&info.relay_addr), plain.relay_url.as_ref());
+    let (rtx, _rrx) = unbounded_channel();
+    let out = out_dir(&dir);
+    let received = tokio::time::timeout(
+        Duration::from_secs(20),
+        session::receive(&info, &out, |_, _| true, |_| false, |_| {}, rtx),
+    )
+    .await
+    .expect("the receive must finish");
+    assert!(received.is_ok(), "got {received:?}");
+    let result = tokio::time::timeout(Duration::from_secs(20), sender)
+        .await
+        .expect("the sender must finish")
+        .unwrap();
+    assert!(matches!(result, Ok(keyp_core::SendOutcome::Completed)));
+}

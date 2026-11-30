@@ -8,18 +8,27 @@
 use std::collections::HashMap;
 
 use keyp_wire::mailbox::{MailboxRequest, MailboxResponse, Slot, Token};
+use keyp_wire::net::{prefix, Prefix};
+
+use crate::limits::{RateLimiter, CLAIM_PER_MIN, FAILED_OPEN_PER_MIN, MAX_KEYS, OPEN_PER_MIN};
 
 pub const MAX_CELLS: usize = 10_000;
 /// Max messages one slot may append. SPAKE2 msg + key-confirmation + sealed connection-info = 3 per
 /// slot; the headroom tolerates retries without enabling storage abuse.
 pub const MAX_MSGS_PER_SLOT: usize = 8;
 /// Max total opaque bytes stored in a single cell (both mailslots combined).
-pub const MAX_CELL_BYTES: usize = 64 * 1024;
+pub const MAX_CELL_BYTES: usize = 4 * 1024;
+/// Max size of one message body (a real handshake message is under 400 bytes).
+pub const MAX_BODY_BYTES: usize = 1024;
+/// Nameplates are drawn from `1..=NAMEPLATE_RANDOM_MAX` first so codes stay short.
+const NAMEPLATE_RANDOM_MAX: u64 = 999;
+const NAMEPLATE_TRIES: usize = 16;
 /// A cell is evicted once more than this many seconds have elapsed since it was claimed (a cell
 /// exactly at the TTL boundary still survives).
 pub const CELL_TTL_SECS: u64 = 600;
-/// Max simultaneously-live cells claimed from one source IP. Narrows nameplate-flood DoS without
-/// any persistent per-client state (the count is derived from live cells).
+/// Max simultaneously-live cells claimed from one source network (IPv4 /24, IPv6 /64). Narrows
+/// nameplate-flood DoS without any persistent per-client state (the count is derived from live
+/// cells).
 pub const MAX_CELLS_PER_IP: usize = 8;
 
 #[derive(Debug)]
@@ -41,12 +50,12 @@ struct Cell {
     bytes: usize,
     /// Unix seconds when the cell was claimed (for TTL eviction).
     created_at: u64,
-    /// Source IP that claimed the cell (for the per-IP claim cap).
-    claimed_by: std::net::IpAddr,
+    /// Network that claimed the cell (for the per-network claim cap).
+    claimed_by: Prefix,
 }
 
 impl Cell {
-    fn new(created_at: u64, a_token: Token, claimed_by: std::net::IpAddr) -> Self {
+    fn new(created_at: u64, a_token: Token, claimed_by: Prefix) -> Self {
         Self {
             a_out: Vec::new(),
             b_out: Vec::new(),
@@ -61,7 +70,7 @@ impl Cell {
     }
 
     /// Whether `token` authorizes acting as `slot` in this cell. A plain comparison: the token is
-    /// a single-use 128-bit capability inside a 120-second-TTL cell; remote timing recovery is not
+    /// a single-use 128-bit capability inside a 10-minute-TTL cell; remote timing recovery is not
     /// a realistic threat at that size and lifetime.
     fn authorizes(&self, slot: Slot, token: &Token) -> bool {
         match slot {
@@ -79,6 +88,9 @@ pub struct Mailbox {
     max_cell_bytes: usize,
     ttl: u64,
     max_cells_per_ip: usize,
+    claim_limit: RateLimiter,
+    open_limit: RateLimiter,
+    failed_open_limit: RateLimiter,
 }
 
 impl Default for Mailbox {
@@ -90,6 +102,9 @@ impl Default for Mailbox {
             max_cell_bytes: MAX_CELL_BYTES,
             ttl: CELL_TTL_SECS,
             max_cells_per_ip: MAX_CELLS_PER_IP,
+            claim_limit: RateLimiter::new(CLAIM_PER_MIN, MAX_KEYS),
+            open_limit: RateLimiter::new(OPEN_PER_MIN, MAX_KEYS),
+            failed_open_limit: RateLimiter::new(FAILED_OPEN_PER_MIN, MAX_KEYS),
         }
     }
 }
@@ -107,7 +122,7 @@ impl Mailbox {
     ) -> MailboxResponse {
         match request {
             MailboxRequest::Claim => self.claim(now_unix, remote_ip),
-            MailboxRequest::Open { nameplate } => self.open(nameplate),
+            MailboxRequest::Open { nameplate } => self.open(nameplate, now_unix, remote_ip),
             MailboxRequest::Add {
                 nameplate,
                 slot,
@@ -123,35 +138,65 @@ impl Mailbox {
     }
 
     fn claim(&mut self, now_unix: u64, remote_ip: std::net::IpAddr) -> MailboxResponse {
+        let net = prefix(remote_ip);
+        if !self.claim_limit.check(net, now_unix) {
+            return rate_limited();
+        }
         // O(cells) scan is deliberate: ≤ MAX_CELLS entries and no extra state to keep
         // consistent with eviction.
-        let live_from_ip = self
-            .cells
-            .values()
-            .filter(|c| c.claimed_by == remote_ip)
-            .count();
-        if live_from_ip >= self.max_cells_per_ip {
+        let live_from_net = self.cells.values().filter(|c| c.claimed_by == net).count();
+        if live_from_net >= self.max_cells_per_ip {
             return error("too many active claims from this address");
         }
         let Ok(token) = new_token() else {
             return error("server rng unavailable");
         };
-        // Allocate the smallest free nameplate so codes stay short (the point of S5). Bounded by the
-        // cell cap, so this also enforces the max-cells limit.
-        match (1..=self.max_cells as u64).find(|n| !self.cells.contains_key(n)) {
+        match self.free_nameplate() {
             Some(nameplate) => {
                 self.cells
-                    .insert(nameplate, Cell::new(now_unix, token, remote_ip));
+                    .insert(nameplate, Cell::new(now_unix, token, net));
                 MailboxResponse::Claimed { nameplate, token }
             }
             None => error("mailbox full"),
         }
     }
 
-    fn open(&mut self, nameplate: u64) -> MailboxResponse {
+    /// A random free nameplate in `1..=999` (so the next one is not predictable), else the smallest
+    /// free one above that. Bounded by the cell cap, so this also enforces the max-cells limit.
+    fn free_nameplate(&self) -> Option<u64> {
+        if self.cells.len() >= self.max_cells {
+            return None;
+        }
+        for _ in 0..NAMEPLATE_TRIES {
+            let mut b = [0u8; 4];
+            getrandom::getrandom(&mut b).ok()?;
+            let n = 1 + u64::from(u32::from_le_bytes(b)) % NAMEPLATE_RANDOM_MAX;
+            if !self.cells.contains_key(&n) {
+                return Some(n);
+            }
+        }
+        (NAMEPLATE_RANDOM_MAX + 1..).find(|n| !self.cells.contains_key(n))
+    }
+
+    fn open(
+        &mut self,
+        nameplate: u64,
+        now_unix: u64,
+        remote_ip: std::net::IpAddr,
+    ) -> MailboxResponse {
+        let net = prefix(remote_ip);
+        if self.failed_open_limit.exceeded(net, now_unix) || !self.open_limit.check(net, now_unix) {
+            return rate_limited();
+        }
         match self.cells.get_mut(&nameplate) {
-            None => MailboxResponse::NotFound,
-            Some(cell) if cell.b_token.is_some() => error("cell already has two sides"),
+            None => {
+                self.failed_open_limit.check(net, now_unix);
+                MailboxResponse::NotFound
+            }
+            Some(cell) if cell.b_token.is_some() => {
+                self.failed_open_limit.check(net, now_unix);
+                error("cell already has two sides")
+            }
             Some(cell) => {
                 let Ok(token) = new_token() else {
                     return error("server rng unavailable");
@@ -176,6 +221,9 @@ impl Mailbox {
         };
         if count >= self.max_msgs_per_slot {
             return error("too many messages for this slot");
+        }
+        if body.len() > MAX_BODY_BYTES {
+            return error("message too large");
         }
         if cell.bytes.saturating_add(body.len()) > self.max_cell_bytes {
             return error("cell byte limit exceeded");
@@ -226,6 +274,10 @@ impl Mailbox {
     }
 }
 
+fn rate_limited() -> MailboxResponse {
+    error("rate limited")
+}
+
 fn error(message: &str) -> MailboxResponse {
     MailboxResponse::Error {
         message: message.to_string(),
@@ -266,12 +318,169 @@ mod tests {
         }
     }
 
+    fn is_error(r: &MailboxResponse, msg: &str) -> bool {
+        matches!(r, MailboxResponse::Error { message } if message == msg)
+    }
+
+    fn add_body(m: &mut Mailbox, np: u64, token: Token, len: usize) -> MailboxResponse {
+        m.handle(
+            MailboxRequest::Add {
+                nameplate: np,
+                slot: Slot::A,
+                token,
+                body: vec![0u8; len],
+            },
+            0,
+            ip("203.0.113.1"),
+        )
+    }
+
     #[test]
-    fn claim_allocates_first_free_nameplate_and_creates_a_cell() {
+    fn claim_creates_distinct_cells() {
         let mut m = Mailbox::new();
-        assert_eq!(claim(&mut m, 0).0, 1);
-        assert_eq!(claim(&mut m, 0).0, 2);
+        let (a, _) = claim(&mut m, 0);
+        let (b, _) = claim(&mut m, 0);
+        assert_ne!(a, b);
         assert_eq!(m.cell_count(), 2);
+    }
+
+    #[test]
+    fn nameplates_random_in_1_999() {
+        let mut m = Mailbox::new();
+        let mut seen = Vec::new();
+        for i in 0..200u8 {
+            let from = ip(&format!("10.1.{i}.1"));
+            let (np, _) = claim_from(&mut m, 0, from);
+            assert!((1..=999).contains(&np), "{np}");
+            seen.push(np);
+        }
+        assert!(
+            seen.windows(2).any(|w| w[1] != w[0] + 1),
+            "nameplates look sequential: {seen:?}"
+        );
+        assert!(seen.iter().any(|&n| n > 100), "{seen:?}");
+    }
+
+    #[test]
+    fn nameplate_fallback_above_999() {
+        let mut m = Mailbox::new();
+        for n in 1..=999u64 {
+            m.cells.insert(
+                n,
+                Cell::new(0, [0u8; 16], keyp_wire::net::prefix(ip("10.9.9.9"))),
+            );
+        }
+        assert_eq!(claim(&mut m, 0).0, 1000);
+        assert_eq!(claim_from(&mut m, 0, ip("203.0.114.1")).0, 1001);
+    }
+
+    #[test]
+    fn claim_rate_limited_at_10_per_minute_per_prefix() {
+        let mut m = Mailbox::new();
+        m.max_cells_per_ip = 1_000;
+        for i in 0..10u8 {
+            claim_from(&mut m, 0, ip(&format!("203.0.113.{i}")));
+        }
+        assert!(is_error(
+            &m.handle(MailboxRequest::Claim, 0, ip("203.0.113.99")),
+            "rate limited"
+        ));
+        claim_from(&mut m, 0, ip("203.0.114.1"));
+        claim_from(&mut m, 60, ip("203.0.113.1"));
+    }
+
+    #[test]
+    fn open_rate_limited_at_20_per_minute_per_prefix() {
+        let from = ip("198.51.100.1");
+        let mut m = Mailbox::new();
+        m.max_cells_per_ip = 1_000;
+        let mut nps = Vec::new();
+        for i in 0..20u8 {
+            nps.push(claim_from(&mut m, 0, ip(&format!("10.2.{i}.1"))).0);
+        }
+        for np in &nps {
+            assert!(matches!(
+                m.handle(MailboxRequest::Open { nameplate: *np }, 0, from),
+                MailboxResponse::Opened { .. }
+            ));
+        }
+        let (extra, _) = claim_from(&mut m, 0, ip("10.3.0.1"));
+        assert!(is_error(
+            &m.handle(MailboxRequest::Open { nameplate: extra }, 0, from),
+            "rate limited"
+        ));
+        assert!(matches!(
+            m.handle(MailboxRequest::Open { nameplate: extra }, 60, from),
+            MailboxResponse::Opened { .. }
+        ));
+    }
+
+    #[test]
+    fn failed_open_rate_limited_at_10_per_minute_per_prefix() {
+        let mut m = Mailbox::new();
+        let from = ip("198.51.100.1");
+        for _ in 0..10 {
+            assert_eq!(
+                m.handle(MailboxRequest::Open { nameplate: 5 }, 0, from),
+                MailboxResponse::NotFound
+            );
+        }
+        assert!(is_error(
+            &m.handle(MailboxRequest::Open { nameplate: 5 }, 0, from),
+            "rate limited"
+        ));
+        // A real cell is also refused while the failed-Open budget is spent.
+        let (np, _) = claim_from(&mut m, 0, ip("203.0.113.1"));
+        assert!(is_error(
+            &m.handle(MailboxRequest::Open { nameplate: np }, 0, from),
+            "rate limited"
+        ));
+        assert_eq!(
+            m.handle(MailboxRequest::Open { nameplate: 5 }, 60, from),
+            MailboxResponse::NotFound
+        );
+        // Another network is unaffected.
+        assert!(matches!(
+            m.handle(MailboxRequest::Open { nameplate: np }, 0, ip("192.0.2.1")),
+            MailboxResponse::Opened { .. }
+        ));
+    }
+
+    #[test]
+    fn cells_per_ip_keyed_on_prefix() {
+        let mut m = Mailbox::new();
+        for i in 0..MAX_CELLS_PER_IP {
+            claim_from(&mut m, 0, ip(&format!("2001:db8:0:1::{}", i + 1)));
+        }
+        assert!(is_error(
+            &m.handle(MailboxRequest::Claim, 0, ip("2001:db8:0:1:ffff::1")),
+            "too many active claims from this address"
+        ));
+        claim_from(&mut m, 0, ip("2001:db8:0:2::1"));
+    }
+
+    #[test]
+    fn cell_bytes_cap_4k() {
+        let mut m = Mailbox::new();
+        let (np, token) = claim(&mut m, 0);
+        for _ in 0..4 {
+            assert_eq!(add_body(&mut m, np, token, 1024), MailboxResponse::Added);
+        }
+        assert!(matches!(
+            add_body(&mut m, np, token, 1),
+            MailboxResponse::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn body_over_1k_rejected() {
+        let mut m = Mailbox::new();
+        let (np, token) = claim(&mut m, 0);
+        assert!(matches!(
+            add_body(&mut m, np, token, 1025),
+            MailboxResponse::Error { .. }
+        ));
+        assert_eq!(add_body(&mut m, np, token, 1024), MailboxResponse::Added);
     }
 
     #[test]
@@ -496,7 +705,7 @@ mod tests {
                     nameplate: np,
                     slot: Slot::A,
                     token: token_a,
-                    body: vec![0u8; MAX_CELL_BYTES + 1],
+                    body: vec![0u8; MAX_BODY_BYTES + 1],
                 },
                 0,
                 ip("203.0.113.1")
@@ -509,7 +718,6 @@ mod tests {
     fn expired_cell_is_evicted_and_its_nameplate_is_reused() {
         let mut m = Mailbox::new();
         let (np, old_token) = claim(&mut m, 1_000);
-        assert_eq!(np, 1);
         m.evict_expired(1_000 + CELL_TTL_SECS + 1);
         assert_eq!(m.cell_count(), 0);
         assert_eq!(
@@ -520,7 +728,10 @@ mod tests {
             ),
             MailboxResponse::NotFound
         );
-        assert_eq!(claim(&mut m, 2_000).0, 1);
+        m.cells.insert(
+            np,
+            Cell::new(2_000, [1u8; 16], keyp_wire::net::prefix(ip("203.0.113.1"))),
+        );
         // The stale token from the evicted cell must not authorize the reclaimed nameplate.
         assert!(matches!(
             m.handle(

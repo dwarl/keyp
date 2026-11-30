@@ -49,6 +49,8 @@ async fn doctor_live_and_dead() {
         .collect();
     assert_eq!(reachable.len(), 2);
     assert!(reachable.iter().all(|c| c.status == Status::Ok));
+    let relay = reachable.iter().find(|c| c.name == "relay reachable");
+    assert_eq!(relay.map(|c| c.detail.as_str()), Some("v4"));
 
     // ── Negative scenario: dead ports ─────────────────────────────────────────
 

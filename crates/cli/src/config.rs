@@ -69,7 +69,8 @@ impl Config {
     }
 }
 
-/// Resolve an endpoint: the env var wins, else the config value, else a clear error.
+/// Resolve an endpoint: the env var wins, else the config value, else a clear error. Any
+/// `scheme://` prefix is stripped so everything downstream sees one canonical `host:port`.
 /// `field_name` is the config.toml key, used only in the error message.
 fn resolve_endpoint(
     env_name: &str,
@@ -79,17 +80,17 @@ fn resolve_endpoint(
 ) -> Result<String> {
     if let Some(value) = env_value.filter(|s| !s.is_empty()) {
         validate_endpoint(&value).map_err(|e| anyhow::anyhow!("{env_name}: {e}"))?;
-        return Ok(value);
+        return Ok(strip_scheme(&value).to_string());
     }
     let value = config_value.with_context(|| {
         format!("{env_name} not set (set {env_name} or {field_name} in config.toml)")
     })?;
     validate_endpoint(&value).map_err(|e| anyhow::anyhow!("{field_name} in config.toml: {e}"))?;
-    Ok(value)
+    Ok(strip_scheme(&value).to_string())
 }
 
 /// Drop an optional leading `scheme://` (letters, digits, `+`, `-`, `.`), as `resolve` does.
-fn strip_scheme(s: &str) -> &str {
+pub(crate) fn strip_scheme(s: &str) -> &str {
     match s.split_once("://") {
         Some((scheme, rest))
             if !scheme.is_empty()
@@ -248,6 +249,22 @@ mod tests {
             assert!(validate_endpoint(bad).is_err(), "{bad}");
         }
         assert!(validate_endpoint(&format!("{}:1", "a".repeat(260))).is_err());
+    }
+
+    #[test]
+    fn scheme_prefix_is_stripped_from_env_and_config_values() {
+        let from_env =
+            resolve_endpoint("KEYP_X", Some("quic://h:1".into()), None, "x_url").unwrap();
+        assert_eq!(from_env, "h:1");
+        let from_file =
+            resolve_endpoint("KEYP_X", None, Some("http://h:2".into()), "x_url").unwrap();
+        assert_eq!(from_file, "h:2");
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "relay_url = \"quic://h:3\"\n");
+        let c = Config::load(d.path()).unwrap();
+        if std::env::var("KEYP_RELAY_URL").is_err() {
+            assert_eq!(c.relay_url().unwrap(), "h:3");
+        }
     }
 
     #[test]

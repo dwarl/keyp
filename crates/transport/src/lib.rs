@@ -37,12 +37,14 @@ impl Server {
         Ok(Self { endpoint })
     }
 
-    /// Bind a PUBLIC server endpoint on `addr` with hardening limits (idle timeout, stream caps).
-    /// Internet-facing services (discovery) use this; [`Server::bind`] keeps quinn defaults.
+    /// Bind a PUBLIC server endpoint on `addr` with hardening limits (idle timeout, stream caps,
+    /// pending-handshake cap). Internet-facing services (discovery) use this; [`Server::bind`]
+    /// keeps quinn defaults.
     pub fn bind_public(addr: SocketAddr, identity: &Identity) -> Result<Self> {
         let (cert_der, key_der) = identity.quic_certificate()?;
         let mut config = server_config(cert_der, key_der)?;
         config.transport_config(public_server_transport_config());
+        config.max_incoming(PUBLIC_MAX_INCOMING);
         let endpoint = quinn::Endpoint::server(config, addr)?;
         Ok(Self { endpoint })
     }
@@ -87,6 +89,12 @@ impl Server {
         }
     }
 
+    /// Wait for the next connection attempt without completing its handshake, so the caller can
+    /// validate, refuse or handshake it concurrently. Errors only once the endpoint is closed.
+    pub async fn accept_incoming(&self) -> Result<quinn::Incoming> {
+        self.endpoint.accept().await.context("endpoint closed")
+    }
+
     /// Wait until every connection on this endpoint has cleanly drained — flushes a graceful
     /// `Connection::close` so the peer reliably sees it before teardown.
     pub async fn wait_idle(&self) {
@@ -121,6 +129,20 @@ pub async fn connect_on(
     synthetic_addr: SocketAddr,
     pinned: [u8; 32],
 ) -> Result<Connection> {
+    let endpoint = client_endpoint_on(socket, pinned)?;
+    let connection = endpoint.connect(synthetic_addr, "keyp")?.await?;
+    Ok(Connection {
+        inner: connection,
+        _endpoint: Some(endpoint),
+    })
+}
+
+/// A client endpoint over an externally-provided socket whose connections pin the server's
+/// identity fingerprint, as in [`connect_on`].
+pub fn client_endpoint_on(
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    pinned: [u8; 32],
+) -> Result<quinn::Endpoint> {
     let runtime = quinn::default_runtime().context("no async runtime available")?;
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
@@ -131,11 +153,7 @@ pub async fn connect_on(
     let mut client_config = client_config_pinned(pinned)?;
     client_config.transport_config(relay_transport_config());
     endpoint.set_default_client_config(client_config);
-    let connection = endpoint.connect(synthetic_addr, "keyp")?.await?;
-    Ok(Connection {
-        inner: connection,
-        _endpoint: Some(endpoint),
-    })
+    Ok(endpoint)
 }
 
 /// An established QUIC connection.
@@ -143,6 +161,16 @@ pub struct Connection {
     inner: quinn::Connection,
     /// Kept alive so a client-side endpoint outlives its connection.
     _endpoint: Option<quinn::Endpoint>,
+}
+
+impl From<quinn::Connection> for Connection {
+    /// Wrap a server-side connection whose handshake completed (see [`Server::accept_incoming`]).
+    fn from(inner: quinn::Connection) -> Self {
+        Self {
+            inner,
+            _endpoint: None,
+        }
+    }
 }
 
 impl Connection {
@@ -349,6 +377,9 @@ fn relay_transport_config() -> Arc<quinn::TransportConfig> {
 
     Arc::new(config)
 }
+
+/// Connection attempts a PUBLIC server endpoint buffers before refusing new ones (quinn: 65536).
+const PUBLIC_MAX_INCOMING: usize = 1024;
 
 /// Transport config for PUBLIC server endpoints (discovery): bound how long an idle or half-open
 /// connection may live and how many concurrent streams one client may open. Dev/LAN and test

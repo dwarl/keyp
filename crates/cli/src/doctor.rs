@@ -110,6 +110,7 @@ fn check_endpoint(
     if let Err(e) = crate::config::validate_endpoint(&v) {
         return (Check::fail(label, format!("{origin}: {e}")), None);
     }
+    let v = crate::config::strip_scheme(&v).to_string();
     (Check::ok(label, format!("{v} ({origin})")), Some(v))
 }
 
@@ -162,10 +163,11 @@ async fn discovery_probe(addr: SocketAddr, req: DiscoveryRequest) -> Result<Disc
     decode_response(&bytes)
 }
 
-/// Probe the relay with a `Register`; a `RegisterAck` proves it is alive and v3 compatible.
+/// Probe the relay with a `Register`, answering its cookie `Challenge`; a `RegisterAck` proves it
+/// is alive and speaks this keyp's relay version.
 async fn check_relay(addr: SocketAddr, timeout: Duration) -> Status {
     match tokio::time::timeout(timeout, relay_probe(addr)).await {
-        Ok(Ok(())) => Status::Ok,
+        Ok(Ok(status)) => status,
         Ok(Err(e)) => Status::Fail(format!("error: {e}")),
         Err(_) => Status::Fail(format!(
             "no response within {}s (server unreachable?)",
@@ -174,7 +176,7 @@ async fn check_relay(addr: SocketAddr, timeout: Duration) -> Status {
     }
 }
 
-async fn relay_probe(addr: SocketAddr) -> Result<()> {
+async fn relay_probe(addr: SocketAddr) -> Result<Status> {
     let bind: SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse().expect("valid v6 bind")
     } else {
@@ -185,19 +187,34 @@ async fn relay_probe(addr: SocketAddr) -> Result<()> {
         .context("binding probe socket")?;
     let mut session_id = [0u8; 16];
     getrandom::getrandom(&mut session_id).map_err(|e| anyhow::anyhow!("rng: {e}"))?;
-    let register = RelayFrame::Register(RegisterBody {
-        version: RELAY_VERSION,
-        session_id,
-        role: Role::A,
-        token: None,
-    })
-    .encode()?;
-    socket.send_to(&register, addr).await?;
+    let register = |cookie| {
+        RelayFrame::Register(RegisterBody {
+            version: RELAY_VERSION,
+            session_id,
+            role: Role::A,
+            token: None,
+            cookie,
+        })
+        .encode()
+    };
+    socket.send_to(&register(None)?, addr).await?;
     let mut buf = vec![0u8; DISCOVERY_LIMIT];
     loop {
         let (len, _src) = socket.recv_from(&mut buf).await?;
-        if let Ok(RelayFrame::RegisterAck(_)) = RelayFrame::decode(&buf[..len]) {
-            return Ok(());
+        match RelayFrame::decode(&buf[..len]) {
+            Ok(RelayFrame::RegisterAck(_)) => return Ok(Status::Ok),
+            Ok(RelayFrame::Challenge {
+                session_id: sid,
+                cookie,
+            }) if sid == session_id => {
+                socket.send_to(&register(Some(cookie))?, addr).await?;
+            }
+            Ok(RelayFrame::VersionMismatch { server_version }) => {
+                return Ok(Status::Fail(format!(
+                    "relay speaks v{server_version}, this keyp speaks v{RELAY_VERSION}"
+                )))
+            }
+            _ => {}
         }
     }
 }
@@ -292,11 +309,15 @@ async fn endpoint_checks(
     let relay_addr = resolve_step(&mut report, "relay", relay_url.as_deref()).await;
     match relay_addr {
         Some(addr) => {
-            let s = check_relay(addr, timeout).await;
+            let status = check_relay(addr, timeout).await;
+            let detail = match status {
+                Status::Ok => format!("v{RELAY_VERSION}"),
+                _ => String::new(),
+            };
             report.checks.push(Check {
                 name: "relay reachable",
-                status: s,
-                detail: String::new(),
+                status,
+                detail,
             });
         }
         None => report
@@ -443,6 +464,26 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let status = check_discovery(addr, Duration::from_millis(200)).await;
         assert!(matches!(status, Status::Fail(_)), "got {status:?}");
+    }
+
+    #[tokio::test]
+    async fn relay_version_mismatch_is_reported() {
+        let fake = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = fake.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (_, src) = fake.recv_from(&mut buf).await.unwrap();
+            let reply = RelayFrame::VersionMismatch { server_version: 3 }
+                .encode()
+                .unwrap();
+            fake.send_to(&reply, src).await.unwrap();
+        });
+
+        let status = check_relay(addr, Duration::from_secs(3)).await;
+        assert_eq!(
+            status,
+            Status::Fail("relay speaks v3, this keyp speaks v4".to_string())
+        );
     }
 
     #[tokio::test]

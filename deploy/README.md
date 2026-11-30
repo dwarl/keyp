@@ -33,10 +33,16 @@ Both speak QUIC, so the ports are **UDP**, not TCP.
 > restart both services is expected (the directory is in-memory, so nothing is lost — senders
 > republish on the next `keyp send`).
 
+> **0.5.0 — BREAKING (relay protocol v4).** 0.4.x clients stop working against a 0.5.0 relay.
+> Deploy in this order: (1) publish the 0.5.0 client releases, (2) redeploy both servers (build a
+> new image tag, e.g. `keyp-servers:0.5.0`, keep the previous one for rollback, re-create both
+> containers with the hardened flags below), (3) update the clients. Expect a brief outage while
+> the containers are re-created; the directory is in-memory, so nothing is lost.
+
 ## Build
 
 ```sh
-cargo build --release -p keyp-relay-server -p keyp-discovery-server
+cargo build --release --locked -p keyp-relay-server -p keyp-discovery-server
 # binaries: target/release/keyp-relay  and  target/release/keyp-discovery
 ```
 
@@ -59,8 +65,12 @@ Override the bind address by editing `Environment=KEYP_RELAY_BIND=…` /
 
 ```sh
 docker build -f deploy/Dockerfile -t keyp-servers .
-docker run -d --name keyp-relay     -p 7824:7824/udp keyp-servers keyp-relay
-docker run -d --name keyp-discovery -p 8443:8443/udp keyp-servers keyp-discovery
+# hardened flags: read-only rootfs, no capabilities, resource limits, log rotation
+HARDEN="--restart unless-stopped --user nobody --read-only --cap-drop=ALL \
+  --security-opt no-new-privileges --memory=512m --pids-limit=256 \
+  --log-opt max-size=10m --log-opt max-file=3"
+docker run -d --name keyp-relay     $HARDEN -p 7824:7824/udp keyp-servers keyp-relay
+docker run -d --name keyp-discovery $HARDEN -p 8443:8443/udp keyp-servers keyp-discovery
 ```
 
 ## From scratch on a fresh VPS (Docker, step by step)
@@ -85,11 +95,15 @@ cd ~/keyp
 docker build -f deploy/Dockerfile -t keyp-servers .
 ```
 
-**3. Run both servers** (`--restart unless-stopped` survives reboots; state is in-memory):
+**3. Run both servers** (`--restart unless-stopped` survives reboots; state is in-memory; the other
+flags harden the container):
 
 ```sh
-docker run -d --name keyp-relay     --restart unless-stopped -p 7824:7824/udp keyp-servers keyp-relay
-docker run -d --name keyp-discovery --restart unless-stopped -p 8443:8443/udp keyp-servers keyp-discovery
+HARDEN="--restart unless-stopped --user nobody --read-only --cap-drop=ALL \
+  --security-opt no-new-privileges --memory=512m --pids-limit=256 \
+  --log-opt max-size=10m --log-opt max-file=3"
+docker run -d --name keyp-relay     $HARDEN -p 7824:7824/udp keyp-servers keyp-relay
+docker run -d --name keyp-discovery $HARDEN -p 8443:8443/udp keyp-servers keyp-discovery
 ```
 
 **4. Open the firewall** (see the Firewall section below) and the cloud security group (inbound
@@ -104,8 +118,8 @@ docker ps                   # both Up
 ```
 
 **6. Point the clients** at `YOUR_VPS_HOST` (see "Point the clients" below), build the client from
-the current `master` (`cargo build --release -p keyp` → `target/release/keyp`) so it speaks the
-current protocol (discovery framing v2 + relay v3), and run the acceptance test.
+the current `master` (`cargo build --release --locked -p keyp` → `target/release/keyp`) so it
+speaks the current protocol (discovery framing v2 + relay v4), and run the acceptance test.
 
 **Updating later:** `git pull` / re-rsync → `docker build … -t keyp-servers .` →
 `docker rm -f keyp-relay keyp-discovery` → re-run step 3. (Across the breaking F1/F3 wire changes
@@ -170,21 +184,34 @@ Both ports are reachable by anyone, so be clear about what is and isn't defended
   and reader survive transient socket errors (B23).
 - Slowloris is bounded: discovery has a 5 s per-request timeout + 30 s idle timeout + stream caps
   (B24).
-- Application state is capped and TTL-evicted: directory records (per-identity + total caps),
-  mailbox cells (10 000 max, 8 active claims per source IP, 600 s TTL), relay sessions (10 000
-  max, 30 s TTL). So a flood cannot grow memory without bound.
+- Discovery handshakes are bounded (0.5.0): unvalidated sources get a QUIC Retry, at most 1024
+  pending connection attempts are buffered, at most 256 connections are served at once (at most 16
+  per network prefix — IPv4 /24, IPv6 /64), and a handshake that does not finish in 5 s is
+  dropped.
+- Discovery rate limits per network prefix and minute (0.5.0): Publish 30, Claim 10, Open 20,
+  failed Open 10; beyond that the request gets `rate limited`. Nameplates are random in 1..=999.
+- Application state is capped and TTL-evicted: directory records (per-identity + total caps,
+  `relay_addr` ≤ 255 bytes), mailbox cells (10 000 max, 8 active claims per network prefix, 4 KiB
+  per cell, 1 KiB per message, 8 KiB per request, 600 s TTL), relay sessions (10 000 max, 64 live
+  sessions per network prefix, 30 s slot TTL, 24 h lifetime). So a flood cannot grow memory
+  without bound.
+- The relay (plain UDP, protocol v4) creates a session only after the client echoes a stateless
+  return-routability cookie, so blind source-IP spoofing cannot fill the session table. Registers
+  are padded to 64 bytes and no relay reply is larger than the request, so the relay is **not** a
+  reflection/amplification vector. Discovery is QUIC, whose anti-amplification + address
+  validation (Retry) give the same property.
 - Relay slots are protected by per-registration capability tokens (B22) — an observer who learns a
-  session id cannot steal the slot or hijack the path.
-- QUIC's built-in anti-amplification + address validation means these servers are **not** a
-  reflection/amplification vector and blind source-IP spoofing can't establish a connection.
+  session id cannot steal the slot or hijack the path. The sender can evict a peer that fails the
+  receiver proof; that `ip:port` is banned for the session.
 
 **NOT defended at the application layer — this is the operator's / provider's job:**
 - **Volumetric DDoS** (a flood of junk UDP saturating the link or CPU). No application can stop an
   L3/L4 flood — rely on your cloud provider's DDoS protection.
-- **Connection/handshake-rate exhaustion.** There is no global cap on concurrent QUIC connections
-  or handshakes/sec on discovery, and no per-IP rate or byte metering on the relay (tracked as
-  RS-3, deferred). A determined attacker reaching the port can burn CPU/bandwidth with
-  valid-looking traffic. Mitigate at the edge:
+- **Rate and bandwidth exhaustion.** The limits above are per network prefix; an attacker with
+  many prefixes (easy with IPv6) can still burn CPU/bandwidth with valid-looking traffic. The
+  relay has no byte metering: a tunnel between two real addresses stays possible within 64
+  sessions per prefix (the 24 h lifetime only forces a re-registration; tracked as RS-3 / B38,
+  deferred). Mitigate at the edge:
   - Cloud DDoS protection / rate limiting (most providers offer a basic tier — enable it).
   - OS packet rate-limiting per source, e.g. nftables/iptables `hashlimit` on UDP 7824/8443.
   - Monitoring + alerts on CPU/bandwidth so a flood is noticed.

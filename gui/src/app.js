@@ -141,6 +141,7 @@ function freshSend(items = []) {
     addError: null, // why the last pick or drop was refused
     delivered: false,
     receiverAuthed: false,
+    rejectedPeer: null, // note to show once a peer failed the proof and was evicted
     recipient: undefined, // set by the 'recipient' event: { fingerprint, name, transferId }
     save: freshSave(),
   };
@@ -276,6 +277,9 @@ function onSendEvent(ev) {
       break;
     case 'receiverAuthenticated':
       s.receiverAuthed = true;
+      break;
+    case 'rejectedPeer':
+      s.rejectedPeer = ev.note;
       break;
     case 'connected':
       s.phase = 'transfer';
@@ -703,6 +707,7 @@ function viewSend() {
           ),
           grid(sendTiles(false), { dim: true }),
           h('div', { class: 'note' }, 'On the other device: open keyp → Receive, or run ', h('b', { class: 'nowrap' }, `keyp recv ${s.code}`)),
+          s.rejectedPeer && h('div', { class: 'note' }, s.rejectedPeer),
         ],
         actions: [cancel],
       };

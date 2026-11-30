@@ -13,6 +13,7 @@ pub mod contact;
 pub mod discovery;
 pub mod ice;
 pub mod mailbox;
+pub mod net;
 pub mod relay;
 pub mod ticket;
 

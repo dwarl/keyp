@@ -6,6 +6,58 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-29
+
+### Breaking
+- **Relay protocol v4.** 0.4.x clients cannot use an updated relay (and 0.5.0 clients cannot use
+  an old one): redeploy both servers and update every client. Keys, short codes and the transfer
+  protocol are unchanged. A 0.5.0 relay answers an old client's Register with a version-mismatch
+  frame, and `keyp doctor` reports "relay speaks vN, this keyp speaks v4".
+
+### Security
+- **Discovery stays up under hostile handshakes (S1).** The directory and short-code mailbox now
+  accept handshakes concurrently: unvalidated sources get a QUIC Retry, at most 256 connections
+  are served at once (at most 16 per network prefix), and a handshake that does not finish in 5 s
+  is dropped. Before, one half-open handshake could stall the server for about 30 s.
+- **The relay no longer trusts source addresses (S2, S11).** A session is created only after the
+  client echoes a stateless return-routability cookie (valid 60-120 s), so spoofed packets can no
+  longer fill the session table or reflect traffic at a victim. Registers are padded to 64 bytes
+  and no reply is larger than the request.
+- **Relay abuse is capped, not closed (S4, partial).** At most 64 sessions per network prefix
+  (IPv4 /24, IPv6 /64); that is the real bound. A session also ends 24 h after creation, but that
+  only forces a re-registration: session ids are chosen by the client, which can register a new
+  one within seconds. A tunnel between two real addresses is still possible within the prefix
+  limit, and spoofed traffic from a known slot address can keep a session alive until its 24 h
+  are up.
+- **A squatter can no longer kill a send (C1).** If a peer fails the receiver proof, the sender
+  evicts it (the relay frees the slot and bans that `ip:port` for the session) and keeps waiting
+  for the real receiver, up to 5 failures. The receiver re-registers every second until
+  acknowledged. The sender handshakes connection attempts concurrently, each within 5 s, so extra
+  connections a squatter opened cannot hold up the real receiver. The CLI and the app say "someone tried to connect without the right code or
+  key; still waiting".
+- **Discovery and mailbox memory is bounded (S3, S6).** `relay_addr` is at most 255 bytes and must
+  be `host:port`; mailbox cells are 4 KiB, message bodies 1 KiB and requests 8 KiB; the per-prefix
+  cell cap is keyed on the network prefix instead of the full address.
+- **Short-code guessing is rate-limited (S5, mitigated).** Per network prefix and minute: Publish
+  30, Claim 10, Open 20, failed Open 10 ("rate limited" beyond that). Nameplates are random in
+  1..=999 instead of sequential. An attacker with many IPv6 /64 networks can still rotate
+  prefixes; the 1-in-65,536 guess per open remains.
+- **Server build and run hardening (S7).** Pinned base images, `cargo build --locked`, a
+  `.dockerignore`, and hardened `docker run` flags in `deploy/`.
+
+### Changed
+- Server logs are quieter (S8): per-request failures are logged at debug level, the relay prints
+  one counter line per minute, and no addresses are logged.
+- A configured endpoint with a `scheme://` prefix is normalised to `host:port` before it is used
+  or published.
+- `keyp doctor` shows the relay protocol version when the relay is reachable
+  (`relay reachable — v4`).
+
+### Fixed
+- Two keyp processes starting at once on a fresh config folder no longer race on creating the
+  identity key: the key file is written in full and then linked into place, so both use the same
+  key and neither can read a half-written file.
+
 ## [0.4.1] - 2026-11-29
 
 ### Compatibility
@@ -184,7 +236,8 @@ First tagged release: a working secure 1:1 peer-to-peer file transfer CLI.
   directed AEAD keys, server availability under hostile handshakes, bounded reads, atomic verified
   receive, private-key file permissions, and sanitized terminal output.
 
-[Unreleased]: https://github.com/dwarl/keyp/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/dwarl/keyp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/dwarl/keyp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/dwarl/keyp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/dwarl/keyp/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/dwarl/keyp/compare/v0.3.0...v0.3.2

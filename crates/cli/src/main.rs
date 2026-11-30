@@ -473,6 +473,14 @@ impl Bar {
         }
     }
 
+    /// One line to stderr that does not tear a bar being drawn.
+    fn note(&self, line: &str) {
+        match self.bar.as_ref().filter(|pb| !pb.is_finished()) {
+            Some(pb) => pb.suspend(|| eprintln!("{line}")),
+            None => eprintln!("{line}"),
+        }
+    }
+
     fn finish(&self) {
         if let Some(pb) = self.bar.as_ref().filter(|pb| !pb.is_finished()) {
             pb.finish_with_message("done");
@@ -618,6 +626,7 @@ impl Sending {
                 println!("code accepted; connecting...")
             }
             TransferEvent::ReceiverAuthenticated => println!("receiver authenticated"),
+            TransferEvent::RejectedPeer => self.bar.note(session::REJECTED_PEER_NOTE),
             TransferEvent::Connected => self.bar.start(self.total),
             TransferEvent::Path { kind } => self.bar.set_path(kind),
             TransferEvent::Progress(n) => self.bar.set_position(n),
@@ -780,6 +789,7 @@ impl Receiving {
             | TransferEvent::WaitingForReceiver
             | TransferEvent::PeerAuthenticated
             | TransferEvent::ReceiverAuthenticated
+            | TransferEvent::RejectedPeer
             | TransferEvent::Delivered
             | TransferEvent::Recipient(_) => {}
         }

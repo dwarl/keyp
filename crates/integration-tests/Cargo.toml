@@ -20,6 +20,7 @@ keyp-discovery-server = { path = "../discovery-server" }
 keyp = { path = "../cli" }
 keyp-pake = { path = "../pake" }
 tokio = { workspace = true }
+quinn.workspace = true
 tempfile.workspace = true
 
 [lints]

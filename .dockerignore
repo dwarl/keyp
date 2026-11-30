@@ -1,0 +1,11 @@
+target/
+**/target/
+docs/
+learning/
+.env
+.env.*
+!.env.example
+.git
+.superpowers/
+.github/
+gui/node_modules/

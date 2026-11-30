@@ -58,6 +58,11 @@ enum UiEvent {
     PeerAuthenticated,
     /// Sending: the receiver proved the per-send secret.
     ReceiverAuthenticated,
+    /// Sending: a peer failed the proof and was evicted; still waiting for the receiver. `note`
+    /// is what to show.
+    RejectedPeer {
+        note: &'static str,
+    },
     /// The peer connection is up.
     Connected,
     /// Receiving: what the sender offers; answer with [`answer`].
@@ -630,6 +635,9 @@ fn pass_on(
         TransferEvent::WaitingForReceiver => UiEvent::Waiting,
         TransferEvent::PeerAuthenticated => UiEvent::PeerAuthenticated,
         TransferEvent::ReceiverAuthenticated => UiEvent::ReceiverAuthenticated,
+        TransferEvent::RejectedPeer => UiEvent::RejectedPeer {
+            note: session::REJECTED_PEER_NOTE,
+        },
         TransferEvent::Connected => UiEvent::Connected,
         TransferEvent::Path { kind } => UiEvent::Path {
             kind: match kind {
@@ -1606,6 +1614,25 @@ mod tests {
             Ok(())
         });
         (channel, seen)
+    }
+
+    #[test]
+    fn rejected_peer_reaches_the_page() {
+        let (ui, seen) = page(|_| {});
+        pass_on(
+            TransferEvent::RejectedPeer,
+            &ui,
+            &mut Throttle::default(),
+            &Peers::default(),
+            None,
+        );
+        assert_eq!(
+            first_of(&seen, "rejectedPeer"),
+            Some(serde_json::json!({
+                "type": "rejectedPeer",
+                "note": "someone tried to connect without the right code or key; still waiting"
+            }))
+        );
     }
 
     fn types(events: &Mutex<Vec<serde_json::Value>>) -> Vec<String> {

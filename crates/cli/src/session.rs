@@ -7,8 +7,11 @@
 //! or `locate_by_code` learns who the sender is without connecting to it, then [`receive`]
 //! connects (pinning that identity) and takes the files.
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +28,7 @@ use keyp_wire::mailbox::ConnectInfo;
 use keyp_wire::relay::Role;
 use keyp_wire::ticket::{Ticket, OLD_TICKET_MSG, TICKET_VERSION};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::config::Config;
@@ -37,6 +41,13 @@ const RECORD_TTL_SECS: u64 = 600;
 const DISCOVERY_LIMIT: usize = 64 * 1024;
 /// How long the sender waits for a receiver once the key or code is out.
 const RECEIVER_WAIT: Duration = Duration::from_secs(600);
+/// How long the sender gives one connection attempt to finish its QUIC handshake.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
+/// How many peers may fail the receiver proof before a send gives up.
+pub const MAX_REJECTED_PEERS: usize = 5;
+/// What a frontend says on [`TransferEvent::RejectedPeer`].
+pub const REJECTED_PEER_NOTE: &str =
+    "someone tried to connect without the right code or key; still waiting";
 /// How long either side waits for the peer's graceful close before tearing down anyway (B10).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const PATH_POLL: Duration = Duration::from_millis(300);
@@ -67,6 +78,8 @@ pub enum TransferEvent {
     PeerAuthenticated,
     /// Sending by key or code: the connected receiver proved the per-send secret.
     ReceiverAuthenticated,
+    /// Sending by key or code: a peer failed the proof and was evicted; still waiting.
+    RejectedPeer,
     /// Direct receive: the certificate fingerprint the sender presented (not checked against
     /// anything), or `None` if it presented none.
     PeerFingerprint(Option<String>),
@@ -101,8 +114,8 @@ pub enum SessionError {
     /// The peer abandoned the transfer on purpose.
     #[error("the other side cancelled the transfer")]
     Cancelled,
-    /// Sending: the device that connected did not prove the per-send secret, so nothing was sent
-    /// and the key or code is spent.
+    /// Sending: [`MAX_REJECTED_PEERS`] devices that connected did not prove the per-send secret,
+    /// so nothing was sent and the key or code is spent.
     #[error(
         "another device (or a keyp older than 0.4) tried to receive this and failed \
          authentication; nothing was sent. Run send again for a new key/code."
@@ -371,8 +384,9 @@ pub async fn send_direct(
     outcome
 }
 
-/// Accept one receiver on `server` and, once it proves `auth_secret`, send `source` over it. The
-/// first receiver that fails the proof ends the send: nothing is written to it.
+/// Accept one receiver on `server` and, once it proves `auth_secret`, send `source` over it. A
+/// peer that fails the proof gets nothing: it is closed and evicted from the relay and the wait
+/// goes on, until the [`MAX_REJECTED_PEERS`]th failure ends the send.
 async fn serve_one_transfer(
     server: &Server,
     magic: Arc<MagicSocket>,
@@ -380,12 +394,12 @@ async fn serve_one_transfer(
     source: &Source,
     events: &UnboundedSender<TransferEvent>,
 ) -> Result<SendOutcome> {
-    let connection = accept_receiver(server, RECEIVER_WAIT).await?;
-    if !receiver_auth::verify(&connection, auth_secret).await {
-        connection.close_with(AUTH_FAILED, AUTH_FAILED_REASON);
-        let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
-        return Err(SessionError::ReceiverNotAuthenticated);
-    }
+    let deadline = tokio::time::Instant::now() + RECEIVER_WAIT;
+    let connection = accept_authenticated(server, auth_secret, deadline, || {
+        magic.evict_peer();
+        emit(events, TransferEvent::RejectedPeer);
+    })
+    .await?;
     emit(events, TransferEvent::ReceiverAuthenticated);
     emit(events, TransferEvent::Connected);
     let watcher = spawn_path_watcher(magic, events.clone());
@@ -493,16 +507,77 @@ fn classify_error(e: CoreError, started: bool, sending: bool) -> SessionError {
     }
 }
 
-/// Wait up to `wait` for the receiver to connect.
-async fn accept_receiver(server: &Server, wait: Duration) -> Result<Connection> {
-    tokio::time::timeout(wait, server.accept())
-        .await
-        .map_err(|_| {
-            SessionError::Network(anyhow::anyhow!(
-                "no receiver connected in time; run send again"
-            ))
-        })?
-        .map_err(SessionError::Network)
+type Proof<'a> = Pin<Box<dyn Future<Output = (Connection, bool)> + Send + 'a>>;
+
+/// Wait until `deadline` for a receiver that proves `auth_secret`. Connection attempts handshake
+/// concurrently, each within [`HANDSHAKE_WAIT`], so one that never completes cannot hold up the
+/// next; established connections are checked one at a time. Until an eviction, every attempt
+/// comes from the peer holding the relay slot, so a failed proof closes all of them, then
+/// `on_rejected` runs (it evicts that peer), until the [`MAX_REJECTED_PEERS`]th failure ends the
+/// send.
+async fn accept_authenticated(
+    server: &Server,
+    auth_secret: &[u8; 32],
+    deadline: tokio::time::Instant,
+    mut on_rejected: impl FnMut(),
+) -> Result<Connection> {
+    let mut handshakes = JoinSet::new();
+    let mut ready: VecDeque<Connection> = VecDeque::new();
+    let mut proof: Option<Proof<'_>> = None;
+    let mut rejected = 0;
+    loop {
+        if proof.is_none() {
+            if let Some(connection) = ready.pop_front() {
+                proof = Some(Box::pin(async move {
+                    let proved = receiver_auth::verify(&connection, auth_secret).await;
+                    (connection, proved)
+                }));
+            }
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => {
+                return Err(SessionError::Network(anyhow::anyhow!(
+                    "no receiver connected in time; run send again"
+                )));
+            }
+            incoming = server.accept_incoming() => {
+                let incoming = incoming.map_err(SessionError::Network)?;
+                handshakes.spawn(tokio::time::timeout(HANDSHAKE_WAIT, incoming));
+            }
+            Some(handshake) = handshakes.join_next() => match handshake {
+                Ok(Ok(Ok(connection))) => ready.push_back(Connection::from(connection)),
+                Ok(Ok(Err(e))) => tracing::debug!(error = %e, "incoming connection failed"),
+                Ok(Err(_)) => tracing::debug!("incoming handshake timed out"),
+                Err(e) => tracing::debug!(error = %e, "handshake task failed"),
+            },
+            (connection, proved) = async { proof.as_mut().expect("guarded").await },
+                if proof.is_some() =>
+            {
+                proof = None;
+                if proved {
+                    return Ok(connection);
+                }
+                connection.close_with(AUTH_FAILED, AUTH_FAILED_REASON);
+                handshakes.abort_all();
+                while let Some(handshake) = handshakes.join_next().await {
+                    if let Ok(Ok(Ok(other))) = handshake {
+                        ready.push_back(Connection::from(other));
+                    }
+                }
+                for other in ready.drain(..) {
+                    other.close_with(AUTH_FAILED, AUTH_FAILED_REASON);
+                }
+                // Flush the closes before the eviction stops the relay forwarding to this peer.
+                let _ = tokio::time::timeout(SHUTDOWN_GRACE, server.wait_idle()).await;
+                drop(connection);
+                rejected += 1;
+                if rejected == MAX_REJECTED_PEERS {
+                    return Err(SessionError::ReceiverNotAuthenticated);
+                }
+                on_rejected();
+            }
+        }
+    }
 }
 
 // ---- receiving --------------------------------------------------------------------------------
@@ -881,7 +956,8 @@ mod tests {
         let identity = keyp_identity::Identity::generate().unwrap();
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), &identity).unwrap();
 
-        let result = accept_receiver(&server, Duration::from_millis(50)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let result = accept_authenticated(&server, &[0; 32], deadline, || {}).await;
 
         match result {
             Err(SessionError::Network(e)) => assert!(e.to_string().contains("no receiver")),

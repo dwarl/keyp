@@ -10,13 +10,21 @@ use crate::WireAddr;
 /// Relay protocol version. Bump on any incompatible change below.
 /// v3: per-slot capability tokens — `RegisterBody.token` + the `RegisterAck` reply (which
 /// replaces the v2 `Reflexive` frame).
-pub const RELAY_VERSION: u16 = 3;
+/// v4: stateless cookie challenge (`RegisterBody.cookie`, `Challenge`), `Evict`,
+/// `VersionMismatch`, and Register padding.
+pub const RELAY_VERSION: u16 = 4;
+
+/// A `Register` datagram is padded to at least this many bytes so no reply can amplify it.
+pub const MIN_REGISTER_LEN: usize = 64;
 
 const TAG_DATA: u8 = 0x01;
 const TAG_REGISTER: u8 = 0x02;
 // 0x03 was `Reflexive` in v2 — retired, never reuse.
 const TAG_SIGNAL: u8 = 0x04;
 const TAG_REGISTER_ACK: u8 = 0x05;
+const TAG_CHALLENGE: u8 = 0x06;
+const TAG_EVICT: u8 = 0x07;
+const TAG_VERSION_MISMATCH: u8 = 0x08;
 
 /// Length of the fixed `Data` header: tag byte + 16-byte session id.
 pub const DATA_HEADER_LEN: usize = 1 + 16;
@@ -60,6 +68,8 @@ pub struct RegisterBody {
     /// (keepalive / NAT rebind). The relay refuses a re-register for an occupied slot without
     /// the right token — an observer who learns the session id can no longer steal the slot.
     pub token: Option<[u8; 16]>,
+    /// Cookie echoed from a `Challenge`; `None` on the first attempt.
+    pub cookie: Option<[u8; 16]>,
 }
 
 /// Body of a `RegisterAck` frame (postcard after the tag byte): relay → registrant reply
@@ -87,6 +97,27 @@ pub enum RelayFrame {
         session_id: [u8; 16],
         payload: Vec<u8>,
     },
+    /// Relay → registrant: echo `cookie` in a new Register to prove the source address.
+    Challenge {
+        session_id: [u8; 16],
+        cookie: [u8; 16],
+    },
+    /// Slot owner (proved by its `token`) asks the relay to free the other slot and ban its address.
+    Evict {
+        session_id: [u8; 16],
+        token: [u8; 16],
+    },
+    /// Relay → registrant: the Register carried an unsupported protocol version.
+    VersionMismatch { server_version: u16 },
+}
+
+/// Version field of any Register-tag datagram, even when the rest of the body uses an older
+/// format (the version is always the first field).
+pub fn peek_register_version(bytes: &[u8]) -> Option<u16> {
+    match bytes.split_first() {
+        Some((&TAG_REGISTER, rest)) => postcard::take_from_bytes::<u16>(rest).ok().map(|(v, _)| v),
+        _ => None,
+    }
 }
 
 impl RelayFrame {
@@ -101,6 +132,9 @@ impl RelayFrame {
                 let mut out = Vec::new();
                 out.push(TAG_REGISTER);
                 out.extend_from_slice(&postcard::to_allocvec(body)?);
+                if out.len() < MIN_REGISTER_LEN {
+                    out.resize(MIN_REGISTER_LEN, 0);
+                }
                 Ok(out)
             }
             RelayFrame::RegisterAck(body) => {
@@ -117,6 +151,25 @@ impl RelayFrame {
                 out.push(TAG_SIGNAL);
                 out.extend_from_slice(session_id);
                 out.extend_from_slice(payload);
+                Ok(out)
+            }
+            RelayFrame::Challenge { session_id, cookie } => {
+                let mut out = Vec::with_capacity(33);
+                out.push(TAG_CHALLENGE);
+                out.extend_from_slice(session_id);
+                out.extend_from_slice(cookie);
+                Ok(out)
+            }
+            RelayFrame::Evict { session_id, token } => {
+                let mut out = Vec::with_capacity(33);
+                out.push(TAG_EVICT);
+                out.extend_from_slice(session_id);
+                out.extend_from_slice(token);
+                Ok(out)
+            }
+            RelayFrame::VersionMismatch { server_version } => {
+                let mut out = vec![TAG_VERSION_MISMATCH];
+                out.extend_from_slice(&server_version.to_be_bytes());
                 Ok(out)
             }
         }
@@ -138,7 +191,16 @@ impl RelayFrame {
                     payload: payload.to_vec(),
                 })
             }
-            TAG_REGISTER => Ok(RelayFrame::Register(postcard::from_bytes(rest)?)),
+            TAG_REGISTER => {
+                if bytes.len() < MIN_REGISTER_LEN {
+                    return Err(anyhow!(
+                        "relay Register frame shorter than the padded minimum"
+                    ));
+                }
+                // Trailing padding after the postcard body is ignored.
+                let (body, _padding) = postcard::take_from_bytes(rest)?;
+                Ok(RelayFrame::Register(body))
+            }
             TAG_REGISTER_ACK => Ok(RelayFrame::RegisterAck(postcard::from_bytes(rest)?)),
             TAG_SIGNAL => {
                 if rest.len() < 16 {
@@ -148,6 +210,32 @@ impl RelayFrame {
                 Ok(RelayFrame::Signal {
                     session_id: sid.try_into().expect("split_at(16) yields 16 bytes"),
                     payload: payload.to_vec(),
+                })
+            }
+            TAG_CHALLENGE | TAG_EVICT => {
+                if rest.len() != 32 {
+                    return Err(anyhow!("relay frame {tag:#x} has the wrong length"));
+                }
+                let a = rest[..16].try_into().expect("16 bytes");
+                let b = rest[16..].try_into().expect("16 bytes");
+                Ok(if tag == TAG_CHALLENGE {
+                    RelayFrame::Challenge {
+                        session_id: a,
+                        cookie: b,
+                    }
+                } else {
+                    RelayFrame::Evict {
+                        session_id: a,
+                        token: b,
+                    }
+                })
+            }
+            TAG_VERSION_MISMATCH => {
+                let v: [u8; 2] = rest
+                    .try_into()
+                    .map_err(|_| anyhow!("relay VersionMismatch frame has the wrong length"))?;
+                Ok(RelayFrame::VersionMismatch {
+                    server_version: u16::from_be_bytes(v),
                 })
             }
             other => Err(anyhow!("unknown relay frame tag {other:#x}")),
@@ -184,6 +272,7 @@ mod tests {
             session_id: [2u8; 16],
             role: Role::B,
             token: Some([7u8; 16]),
+            cookie: Some([3u8; 16]),
         });
         assert_eq!(RelayFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
     }
@@ -195,6 +284,7 @@ mod tests {
             session_id: [2u8; 16],
             role: Role::A,
             token: None,
+            cookie: None,
         });
         assert_eq!(RelayFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
     }
@@ -338,6 +428,7 @@ mod tests {
             session_id: [1u8; 16],
             role: Role::A,
             token: None,
+            cookie: None,
         })
         .encode()
         .unwrap();
@@ -345,7 +436,107 @@ mod tests {
     }
 
     #[test]
-    fn relay_version_is_three() {
-        assert_eq!(RELAY_VERSION, 3);
+    fn relay_version_is_four() {
+        assert_eq!(RELAY_VERSION, 4);
+    }
+
+    fn sample_register() -> RegisterBody {
+        RegisterBody {
+            version: RELAY_VERSION,
+            session_id: [2u8; 16],
+            role: Role::A,
+            token: None,
+            cookie: None,
+        }
+    }
+
+    #[test]
+    fn challenge_round_trips() {
+        let frame = RelayFrame::Challenge {
+            session_id: [1u8; 16],
+            cookie: [2u8; 16],
+        };
+        assert_eq!(RelayFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
+    }
+
+    #[test]
+    fn evict_round_trips() {
+        let frame = RelayFrame::Evict {
+            session_id: [1u8; 16],
+            token: [9u8; 16],
+        };
+        assert_eq!(RelayFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
+    }
+
+    #[test]
+    fn version_mismatch_round_trips() {
+        let frame = RelayFrame::VersionMismatch { server_version: 4 };
+        assert_eq!(RelayFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
+    }
+
+    #[test]
+    fn register_is_padded_to_64() {
+        let bytes = RelayFrame::Register(sample_register()).encode().unwrap();
+        assert_eq!(bytes.len(), MIN_REGISTER_LEN);
+        let full = RelayFrame::Register(RegisterBody {
+            token: Some([1; 16]),
+            cookie: Some([2; 16]),
+            ..sample_register()
+        })
+        .encode()
+        .unwrap();
+        assert!(full.len() >= MIN_REGISTER_LEN);
+    }
+
+    #[test]
+    fn short_register_rejected() {
+        let bytes = RelayFrame::Register(sample_register()).encode().unwrap();
+        assert!(RelayFrame::decode(&bytes[..MIN_REGISTER_LEN - 1]).is_err());
+    }
+
+    #[test]
+    fn challenge_ack_mismatch_fit_in_64() {
+        let sa: std::net::SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let frames = [
+            RelayFrame::Challenge {
+                session_id: [1; 16],
+                cookie: [2; 16],
+            },
+            RelayFrame::RegisterAck(RegisterAckBody {
+                token: [9; 16],
+                observed: sa.into(),
+            }),
+            RelayFrame::VersionMismatch {
+                server_version: u16::MAX,
+            },
+        ];
+        for f in frames {
+            assert!(f.encode().unwrap().len() <= 64, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn peek_version_of_v3_register() {
+        // v3 body: { version, session_id, role, token } — the version comes first.
+        #[derive(Serialize)]
+        struct V3 {
+            version: u16,
+            session_id: [u8; 16],
+            role: Role,
+            token: Option<[u8; 16]>,
+        }
+        let mut bytes = vec![TAG_REGISTER];
+        bytes.extend(
+            postcard::to_allocvec(&V3 {
+                version: 3,
+                session_id: [1; 16],
+                role: Role::A,
+                token: None,
+            })
+            .unwrap(),
+        );
+        assert_eq!(peek_register_version(&bytes), Some(3));
+        assert_eq!(peek_register_version(&[TAG_DATA, 1, 2]), None);
+        assert_eq!(peek_register_version(&[]), None);
     }
 }

@@ -18,6 +18,7 @@ path = "src/lib.rs"
 keyp-wire = { path = "../wire" }
 keyp-observability = { path = "../observability" }
 anyhow.workspace = true
+blake3.workspace = true
 getrandom.workspace = true
 tokio.workspace = true
 tracing.workspace = true
