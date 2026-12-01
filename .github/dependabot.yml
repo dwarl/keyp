@@ -8,3 +8,24 @@ updates:
     groups:
       actions:
         patterns: ['*']
+
+  # Rust dependencies. There are two lockfiles: the root workspace (CLI + servers) and the desktop
+  # app, which is kept out of the workspace (gui/src-tauri/Cargo.toml) and so has its own
+  # Cargo.lock. Both must be listed, or a fix lands in the CLI while the installers keep the
+  # vulnerable version. Minor/patch bumps are grouped into one weekly PR per lockfile; security
+  # updates still arrive as separate PRs.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-root:
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: /gui/src-tauri
+    schedule:
+      interval: weekly
+    groups:
+      cargo-gui:
+        update-types: [minor, patch]
