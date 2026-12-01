@@ -14,7 +14,7 @@ authors = ["keyp authors"]
 [workspace.dependencies]
 # Certificate + Ed25519 key generation. `ring` backend keeps builds light and matches the
 # rustls `ring` provider we use in the transport layer later.
-rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 blake3 = "1"
 anyhow = "1"
 thiserror = "1"
