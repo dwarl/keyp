@@ -6,6 +6,19 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+### Security
+- **QUIC library updated (quinn-proto 0.11.14 → 0.11.19)** in `keyp`, the discovery server and
+  the desktop app. Fixes remote crashes (panic) and memory exhaustion a peer or any client of the
+  discovery server could trigger: GHSA-4w2j-m93h-cj5j, GHSA-2hv7-gw8g-gpq5,
+  GHSA-hmxj-32vh-65vr, GHSA-465w-v9q3-7j98, GHSA-53rm-773f-4q8c, GHSA-wppq-2f6r-wfvm.
+  Redeploy the discovery server (the relay does not use QUIC or TLS and is unaffected).
+- **TLS library updated (rustls 0.23.40 → 0.23.46, rustls-webpki 0.103.13 → 0.103.17)** in
+  `keyp`, the discovery server and the desktop app.
+
+### Changed
+- Dependabot now watches both Rust lockfiles (the workspace and the desktop app's own
+  `gui/src-tauri/Cargo.lock`), so dependency fixes reach the installers too.
+
 ## [0.5.1] - 2026-11-30
 
 ### Added
