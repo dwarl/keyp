@@ -18,6 +18,10 @@ All notable changes to keyp are documented here. The format is based on
 ### Changed
 - Dependabot now watches both Rust lockfiles (the workspace and the desktop app's own
   `gui/src-tauri/Cargo.lock`), so dependency fixes reach the installers too.
+- Release supply chain: Dependabot waits 7 days before proposing a new release of a dependency
+  or action (security updates are not delayed), also watches the desktop app's npm tooling,
+  and leaves semver-major bumps to manual updates; release builds install npm packages with
+  `--ignore-scripts`.
 
 ## [0.5.1] - 2026-11-30
 
