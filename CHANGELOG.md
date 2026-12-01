@@ -6,9 +6,13 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-01
+
+Security update; please update. Same wire protocol as 0.5.0/0.5.1.
+
 ### Security
 - **QUIC library updated (quinn-proto 0.11.14 → 0.11.19)** in `keyp`, the discovery server and
-  the desktop app. Fixes remote crashes (panic) and memory exhaustion a peer or any client of the
+  the desktop app (the 0.5.1 desktop installers still had the old version). Fixes remote crashes (panic) and memory exhaustion a peer or any client of the
   discovery server could trigger: GHSA-4w2j-m93h-cj5j, GHSA-2hv7-gw8g-gpq5,
   GHSA-hmxj-32vh-65vr, GHSA-465w-v9q3-7j98, GHSA-53rm-773f-4q8c, GHSA-wppq-2f6r-wfvm.
   Redeploy the discovery server (the relay does not use QUIC or TLS and is unaffected).
@@ -22,6 +26,9 @@ All notable changes to keyp are documented here. The format is based on
   or action (security updates are not delayed), also watches the desktop app's npm tooling,
   and leaves semver-major bumps to manual updates; release builds install npm packages with
   `--ignore-scripts`.
+- Minor/patch dependency updates (tokio 1.54, quinn 0.11.12, clap, blake3, postcard and
+  others) and newer release-workflow actions (checkout 7, upload-artifact 7,
+  download-artifact 8, action-gh-release 3).
 
 ## [0.5.1] - 2026-11-30
 
@@ -263,7 +270,9 @@ First tagged release: a working secure 1:1 peer-to-peer file transfer CLI.
   directed AEAD keys, server availability under hostile handshakes, bounded reads, atomic verified
   receive, private-key file permissions, and sanitized terminal output.
 
-[Unreleased]: https://github.com/dwarl/keyp/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/dwarl/keyp/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/dwarl/keyp/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/dwarl/keyp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/dwarl/keyp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/dwarl/keyp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/dwarl/keyp/compare/v0.3.2...v0.4.0
