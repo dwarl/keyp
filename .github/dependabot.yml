@@ -1,10 +1,16 @@
 version: 2
 updates:
   # Keeps the SHA-pinned actions in .github/workflows up to date (the `# vX.Y.Z` comments too).
+  # Action majors are kept: they are pinned by SHA and reviewed in the PR.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    # Supply-chain guard: only propose a release after it has been public for a week, so a
+    # hijacked or malicious version is usually yanked before it reaches us. Security updates
+    # are not delayed by cooldown.
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ['*']
@@ -14,10 +20,19 @@ updates:
   # Cargo.lock. Both must be listed, or a fix lands in the CLI while the installers keep the
   # vulnerable version. Minor/patch bumps are grouped into one weekly PR per lockfile; security
   # updates still arrive as separate PRs.
+  #
+  # Semver-major bumps are ignored: they usually need code changes and both lockfiles updated
+  # together (a Dependabot PR only touches one, so `--locked` fails on the other). They are done
+  # by hand.
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
     groups:
       cargo-root:
         update-types: [minor, patch]
@@ -26,6 +41,23 @@ updates:
     directory: /gui/src-tauri
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
     groups:
       cargo-gui:
         update-types: [minor, patch]
+
+  # The Tauri CLI (npm) is the only third-party code that runs in the step holding the Apple
+  # signing secrets, so it is watched too and updated only on purpose.
+  - package-ecosystem: npm
+    directory: /gui
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
