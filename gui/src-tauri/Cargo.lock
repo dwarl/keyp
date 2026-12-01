@@ -2537,7 +2537,7 @@ dependencies = [
  "serde",
  "thiserror 1.0.69",
  "tokio",
- "toml 0.8.2",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "zeroize",
 ]
@@ -2590,7 +2590,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tempfile",
  "tokio",
- "toml 0.8.2",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

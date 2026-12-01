@@ -47,7 +47,7 @@ ring = "0.17"
 # Wipe PAKE shared-secret and derived-key bytes from memory on drop.
 zeroize = "1"
 # TOML config + trust-store (de)serialization.
-toml = "0.8"
+toml = "1.2"
 # Structured logging facade + subscriber (env-filter driven; see crates/observability).
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
