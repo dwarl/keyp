@@ -19,7 +19,8 @@ env:
 # - every action is pinned to a full commit SHA (Dependabot keeps the pins fresh);
 # - no cargo cache in release jobs (a poisoned cache must not reach signed builds);
 # - Apple signing secrets exist only in the macOS jobs (environment `release`) and only in the
-#   step that signs/notarizes, after everything has been compiled without them.
+#   step that signs/notarizes, after everything has been compiled without them;
+# - `npm ci --ignore-scripts`: npm packages install from the lockfile and run no install scripts.
 
 jobs:
   build:
@@ -244,7 +245,7 @@ jobs:
 
       - name: Install frontend tooling
         working-directory: gui
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build
         working-directory: gui
@@ -297,7 +298,7 @@ jobs:
 
       - name: Install frontend tooling
         working-directory: gui
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build
         working-directory: gui
