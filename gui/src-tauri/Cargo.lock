@@ -2535,7 +2535,7 @@ dependencies = [
  "keyp-wire",
  "quinn",
  "serde",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
  "tokio",
  "toml 0.8.2",
  "tracing",
@@ -2550,7 +2550,7 @@ dependencies = [
  "blake3",
  "keyp-wire",
  "libc",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]

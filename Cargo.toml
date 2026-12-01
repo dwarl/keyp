@@ -17,7 +17,7 @@ authors = ["keyp authors"]
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 blake3 = "1"
 anyhow = "1"
-thiserror = "1"
+thiserror = "2"
 tempfile = "3"
 # Protocol message serialization. serde derives (de)serialization; postcard is a compact binary
 # format well suited to wire protocols.
