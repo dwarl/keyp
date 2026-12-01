@@ -756,7 +756,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "directories",
- "getrandom 0.2.17",
+ "getrandom 0.4.2",
  "indicatif",
  "keyp-core",
  "keyp-identity",
@@ -794,7 +794,7 @@ name = "keyp-discovery-server"
 version = "0.5.1"
 dependencies = [
  "anyhow",
- "getrandom 0.2.17",
+ "getrandom 0.4.2",
  "keyp-identity",
  "keyp-observability",
  "keyp-transport",
@@ -839,7 +839,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "bytes",
- "getrandom 0.2.17",
+ "getrandom 0.4.2",
  "if-addrs",
  "keyp-identity",
  "keyp-transport",
@@ -864,7 +864,7 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "blake3",
- "getrandom 0.2.17",
+ "getrandom 0.4.2",
  "ring",
  "spake2",
  "zeroize",
@@ -876,7 +876,7 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "blake3",
- "getrandom 0.2.17",
+ "getrandom 0.4.2",
  "keyp-observability",
  "keyp-wire",
  "tokio",
