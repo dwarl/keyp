@@ -34,7 +34,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "ne
 x509-parser = "0.16"
 # CLI argument parsing and per-OS standard directories for storing the identity.
 clap = { version = "4", features = ["derive"] }
-directories = "5"
+directories = "6"
 # Ed25519 signing/verification of discovery records (key imported from rcgen's PKCS#8).
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 getrandom = "0.2"
