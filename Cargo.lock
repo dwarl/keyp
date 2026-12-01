@@ -768,7 +768,7 @@ dependencies = [
  "quinn",
  "serde",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
  "tokio",
  "toml",
  "tracing",
@@ -784,7 +784,7 @@ dependencies = [
  "keyp-wire",
  "libc",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]
