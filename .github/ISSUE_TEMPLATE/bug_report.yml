@@ -1,0 +1,39 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Include error messages.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: keyp version on both sides
+      placeholder: "sender 0.5.2 (app), receiver 0.5.2 (CLI)"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating systems
+      placeholder: "macOS 15 → Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      options:
+        - Same network (LAN)
+        - Different networks (internet)
+        - Not sure
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`keyp doctor` output"
+      description: For connection problems. Remove anything you consider private.
+      render: text
