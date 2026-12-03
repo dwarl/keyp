@@ -41,7 +41,7 @@ person the code it shows. They open keyp → Receive and type it in.
 
 | macOS | Windows | Linux |
 |-------|---------|-------|
-| `keyp_<version>_universal.dmg` (signed and notarized) | `keyp_<version>_x64-setup.exe` | `.AppImage` or `.deb` |
+| `keyp-desktop-<version>-macos-universal.dmg` (signed and notarized) | `keyp-desktop-<version>-windows-x86_64-setup.exe` | `.AppImage` or `.deb` |
 
 **Command line:**
 
@@ -147,12 +147,12 @@ Download the archive for your platform from the
 `PATH`:
 
 ```sh
-shasum -a 256 -c keyp-<version>-<target>.tar.gz.sha256   # or: sha256sum -c
-tar xzf keyp-<version>-<target>.tar.gz
+shasum -a 256 -c keyp-<version>-<platform>.tar.gz.sha256   # or: sha256sum -c
+tar xzf keyp-<version>-<platform>.tar.gz
 ```
 
-Archives: `x86_64-unknown-linux-gnu` (glibc; built on Ubuntu 22.04), `aarch64-apple-darwin`,
-`x86_64-apple-darwin`, `x86_64-pc-windows-msvc` (`.zip`).
+Archives: `linux-x86_64` (glibc; built on Ubuntu 22.04), `macos-arm64` (Apple silicon),
+`macos-x86_64` (Intel), `windows-x86_64` (`.zip`). Each release lists direct download links.
 
 From source (Rust stable):
 

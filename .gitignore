@@ -51,3 +51,6 @@ Cargo.lock.orig
 *.p8
 *.mobileprovision
 *.provisionprofile
+
+# License notices copied in by the release workflow
+/gui/src-tauri/THIRD_PARTY_LICENSES.txt

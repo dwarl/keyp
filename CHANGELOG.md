@@ -6,6 +6,14 @@ All notable changes to keyp are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- **Release downloads have readable names** (`keyp-<version>-linux-x86_64.tar.gz`,
+  `keyp-<version>-macos-arm64.tar.gz`, `keyp-desktop-<version>-macos-universal.dmg`, ...), and
+  each release lists direct download links for every platform.
+- Release archives and the desktop app include `THIRD_PARTY_LICENSES.txt`: the license texts of
+  every Rust crate they are built from. The command-line archives also include `LICENSE-MIT` and
+  `LICENSE-APACHE`.
+
 ## [0.5.2] - 2026-12-01
 
 Security update; please update. Same wire protocol as 0.5.0/0.5.1.

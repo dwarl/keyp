@@ -1,0 +1,22 @@
+OPEN-SOURCE NOTICES
+
+keyp is built from the open-source Rust packages (crates) listed below, its own included. Each
+license text is followed by the crates distributed under it.
+
+Summary:
+{{#each overview}}
+  {{{name}}} ({{{id}}}): {{count}}
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  - {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}
