@@ -1,0 +1,32 @@
+# cargo-about: third-party license notices shipped with release builds
+# (see .github/scripts/third-party-licenses.sh).
+
+# Preference order when a crate offers a choice (e.g. "MIT OR Apache-2.0" resolves to MIT).
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSD-1-Clause",
+    "MIT-0",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+
+# Every platform a release is built for.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+# Only code that ends up in the shipped binaries.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
